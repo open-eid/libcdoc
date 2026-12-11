@@ -62,11 +62,6 @@ struct CDOC_EXPORT Configuration {
     static constexpr char const *PHONE_NUMBER = "PHONE_NUMBER";
 #endif
     /**
-     * @brief Maximum decompressed payload size for CDoc1 zlib content (bytes).
-     * Default: 2 GiB.
-     */
-    static constexpr char const *CDOC1_MAX_DECOMPRESSED_SIZE = "CDOC1_MAX_DECOMPRESSED_SIZE";
-    /**
      * @brief Maximum decompressed payload size for CDoc2 zlib content (bytes).
      * Default: 20 GiB.
      */
