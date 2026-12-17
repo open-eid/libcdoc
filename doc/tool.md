@@ -65,6 +65,13 @@ option are provided then depending on encryption method, the `label` may be igno
 symmetric key and password case. Refer [Appendix D](https://open-eid.github.io/CDOC2/1.1/02_protocol_and_cryptography_spec/appendix_d_keylabel/) section of 
 *CDOC2 container format* specification for examples of machine-readable key-labels.
 If '?' is used in place of PIN or PASSWORD the tool asks for the value interactively.
+On a terminal it prompts without echo; otherwise it reads one line from standard input. An empty input stream is an error.
+
+`env:NAME` in place of PASSWORD, PIN or SECRET_KEY_HEX reads the environment variable `NAME`, for example
+`Test:pw:env:CDOC_PASSWORD` or `:p11pk:0:env:CDOC_PIN::Isikutuvastus`. A PIN field `env` followed by another field is
+therefore read as an environment variable name. Any other value is used as supplied and replaced with asterisks in the
+command line at startup. Other processes can see the value before masking, and process creation auditing can record it,
+so the tool prints a warning. A process's environment is visible only to its owner and administrators.
 
 ### Examples
 
@@ -136,6 +143,9 @@ instead (see [Filename handling](filenames.md)).
 - `FILE` - encrypted file to be decrypted.
 - `OUTPUT_DIR` - output directory where the files are decrypted. If not specified then current working directory is used. Files are extracted with flattened, 
 sanitized names; existing files are never overwritten by default.
+
+`--password`, `--pin`, `--secret` and `--pkey` also accept `env:NAME`, which reads the environment variable `NAME`. Any other
+value given on the command line is masked at startup with the same caveats as for [Recipients](#Recipients).
 
 ### Examples
 

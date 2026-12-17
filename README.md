@@ -26,6 +26,7 @@ For more information refer [doc/intro.md](doc/intro.md) document.
         # Fedora
         sudo dnf install cmake ninja-build gcc-c++ libxml2-devel openssl-devel zlib-devel flatbuffers-devel flatbuffers-compiler
 
+	* g++-12 - Required on Ubuntu 22.04, whose default g++ 11 cannot compile the sources; build with `CXX=g++-12`
 	* doxygen - Optional, for API documentation
 	* libboost-test-dev - Optional, for unit tests
 	* swig - Optional, for C# and Java bindings
