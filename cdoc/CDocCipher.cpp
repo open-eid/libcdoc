@@ -392,6 +392,11 @@ fill_recipients_from_rcpt_info(ToolConf& conf, ToolCrypto& crypto, std::vector<l
 #endif
         }
 
+        // The writers reject an empty recipient only after the output file is truncated
+        if (key.isEmpty()) {
+            LOG_ERROR("Cannot create recipient {}: invalid certificate or key, or unsupported type", idx + 1);
+            return false;
+        }
         rcpts.push_back(std::move(key));
     }
     return true;
@@ -437,7 +442,8 @@ int CDocCipher::Encrypt(ToolConf& conf, std::vector<libcdoc::RcptInfo>& recipien
     }
 
     vector<libcdoc::Recipient> rcpts;
-    fill_recipients_from_rcpt_info(conf, crypto, rcpts, recipients);
+    if (!fill_recipients_from_rcpt_info(conf, crypto, rcpts, recipients))
+        return WRONG_ARGUMENTS;
 
     if (rcpts.empty()) {
         LOG_ERROR("No key for encryption was found");
@@ -770,7 +776,8 @@ CDocCipher::ReEncrypt(ToolConf& conf, RcptInfo& dec_info, std::vector<libcdoc::R
     network.rcpt_idx = lock_idx;
 
     vector<libcdoc::Recipient> rcpts;
-    fill_recipients_from_rcpt_info(conf, crypto, rcpts, enc_info);
+    if (!fill_recipients_from_rcpt_info(conf, crypto, rcpts, enc_info))
+        return WRONG_ARGUMENTS;
 
     if (rcpts.empty()) {
         LOG_ERROR("No key for encryption was found");

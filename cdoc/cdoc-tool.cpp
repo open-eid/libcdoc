@@ -1,7 +1,11 @@
 // SPDX-FileCopyrightText: Estonian Information System Authority
 // SPDX-License-Identifier: LGPL-2.1-or-later
 
+#include <algorithm>
+#include <charconv>
+#include <cstdlib>
 #include <iostream>
+#include <ranges>
 #ifndef _WIN32
 #include <termios.h>
 #include <unistd.h>
@@ -31,6 +35,32 @@ enum {
     RESULT_USAGE = -2
 };
 
+// Unlike std::stoi, it never throws and rejects leading whitespace, a '+' sign and trailing characters
+template<typename T>
+[[nodiscard]] static constexpr bool
+parseInteger(std::string_view text, T &value, int base = 10)
+{
+    if (text.empty())
+        return false;
+    const auto *end = text.data() + text.size();
+    const auto [ptr, ec] = std::from_chars(text.data(), end, value, base);
+    return ec == std::errc{} && ptr == end;
+}
+
+// Parses a decimal or 0x-prefixed hexadecimal PKCS#11 slot ID, which is a CK_ULONG limited to 32 bits
+[[nodiscard]] static bool
+parse_slot(std::string_view text, int64_t &slot)
+{
+    uint32_t value{};
+    const bool hex = text.starts_with("0x");
+    if (hex)
+        text.remove_prefix(2);
+    if (!parseInteger(text, value, hex ? 16 : 10))
+        return false;
+    slot = value;
+    return true;
+}
+
 static void
 print_version(ostream& ofs)
 {
@@ -53,6 +83,8 @@ print_usage(ostream& ofs)
     ofs << "    [label]:p11sk:SLOT:[PIN]:[PKCS11 ID]:[PKCS11 LABEL] - use AES key from PKCS11 module" << endl;
     ofs << "    [label]:p11pk:SLOT:[PIN]:[PKCS11 ID]:[PKCS11 LABEL] - use public key from PKCS11 module" << endl;
     ofs << "    [label]:share:ID                  - keyshares with given ID (personal code)" << endl;
+    ofs << "    PASSWORD, PIN and SECRET_KEY_HEX accept env:NAME to read environment variable NAME." << endl;
+    ofs << "    '?' as PASSWORD or PIN prompts for it. Other values are masked at startup but can be seen before that." << endl;
     ofs << "  --v1                      - creates CDOC1 version container. Supported only for encryption with certificate." << endl;
     ofs << "  --genlabel                - Generate machine-readable label." << endl;
     ofs << "  --allow-pathnames         - Allow full pathnames in container filenames (default: strip to basename)." << endl;
@@ -73,6 +105,8 @@ print_usage(ostream& ofs)
     ofs << "    --safe                  - extract non-conformant containers, with repaired file names" << endl;
     ofs << "    --lenient               - extract with entry names as stored (no name checks)" << endl;
     ofs << "    --overwrite             - allow replacing existing files (default: rename instead)" << endl;
+    ofs << "    --password, --pin, --secret and --pkey accept env:NAME to read environment variable NAME." << endl;
+    ofs << "    '?' as PASSWORD or PIN prompts for it. Other values are masked at startup but can be seen before that." << endl;
     ofs << endl;
     ofs << "cdoc-tool locks FILE" << endl;
     ofs << endl;
@@ -88,7 +122,7 @@ print_usage(ostream& ofs)
 }
 
 static std::vector<uint8_t>
-fromB64(const std::string& data)
+fromB64(std::string_view data)
 {
     // jwt::base::details::decode throws std::runtime_error on malformed
     // base64; an invalid --accept certificate file must not crash the tool.
@@ -106,11 +140,10 @@ load_certs(ToolConf& conf, const std::string& filename)
 {
     std::vector<uint8_t> content = readAllBytes(filename);
     if ((content.size() > 3) && (content[0] == 'M') && (content[1] == 'I') && (content[2] == 'I')) {
-        std::string cstr(content.cbegin(), content.cend());
-        std::vector<std::string> parts = split(cstr, '\n');
-        for (auto part : parts) {
-            if (part.size() > 3) {
-                std::vector<uint8_t> v = fromB64(part);
+        std::string_view text(reinterpret_cast<const char *>(content.data()), content.size());
+        for (auto line : text | std::views::split('\n')) {
+            if (line.size() > 3) {
+                std::vector<uint8_t> v = fromB64(std::string_view(line.begin(), line.end()));
                 if (v.empty()) {
                     LOG_WARN("Skipping invalid base64 line in {}", filename);
                     continue;
@@ -123,31 +156,142 @@ load_certs(ToolConf& conf, const std::string& filename)
     }
 }
 
-static void
+// Reads one line from standard input, without echo and with a prompt only on a terminal
+static bool
 inputSecret(SecureBytes& secret, std::string_view text)
 {
-    cout << text;
 #ifdef _WIN32
     HANDLE hStdin = GetStdHandle(STD_INPUT_HANDLE);
     DWORD mode = 0;
-    GetConsoleMode(hStdin, &mode);
-    SetConsoleMode(hStdin, mode & ~ENABLE_ECHO_INPUT);
+    bool console = GetConsoleMode(hStdin, &mode);
+    if (console)
+        SetConsoleMode(hStdin, mode & ~ENABLE_ECHO_INPUT);
 #else
     termios o {};
-    tcgetattr(STDIN_FILENO, &o);
-    termios n = o;
-    n.c_lflag &= ~ECHO;
-    tcsetattr(STDIN_FILENO, TCSANOW, &n);
+    bool console = tcgetattr(STDIN_FILENO, &o) == 0;
+    if (console) {
+        termios n = o;
+        n.c_lflag &= ~ECHO;
+        tcsetattr(STDIN_FILENO, TCSANOW, &n);
+    }
 #endif
+    if (console)
+        cerr << text << flush;
     string result;
-    getline(std::cin, result);
+    bool ok = bool(getline(std::cin, result));
+    if (console) {
 #ifdef _WIN32
-    SetConsoleMode(hStdin, mode);
+        SetConsoleMode(hStdin, mode);
 #else
-    tcsetattr(STDIN_FILENO, TCSANOW, &o);
-    cout << endl;
+        tcsetattr(STDIN_FILENO, TCSANOW, &o);
 #endif
-    secret.assign(result.begin(), result.end());
+        cerr << endl;
+    }
+    if (ok)
+        secret.assign(result.cbegin(), result.cend());
+    // getline can leave partial input in the buffer on failure too
+    OPENSSL_cleanse(result.data(), result.size());
+    return ok;
+}
+
+// Overwrites a secret in the command line, which other processes can read.
+// A negative field masks the whole argument, otherwise only that ':'-separated field.
+static void
+hide_argument(char *arg, int field)
+{
+    int current = 0;
+    for (char *p = arg; *p; ++p) {
+        if (field >= 0 && *p == ':')
+            ++current;
+        else if (field < 0 || current == field)
+            *p = '*';
+    }
+#ifdef _WIN32
+    // Process listings on Windows read the command line from the PEB, not the CRT argv copy.
+    auto index = std::find(__argv, __argv + __argc, arg) - __argv;
+    if (index == __argc)
+        return;
+    wchar_t *p = GetCommandLineW();
+    // The program name is parsed without escapes, see "Parsing C command-line arguments".
+    if (*p == L'"') {
+        for (++p; *p && *p != L'"'; ++p);
+        if (*p)
+            ++p;
+    } else {
+        for (; *p && *p != L' ' && *p != L'\t'; ++p);
+    }
+    for (decltype(index) i = 1; *p && i <= index; ++i) {
+        for (; *p == L' ' || *p == L'\t'; ++p);
+        bool quoted = false;
+        size_t backslashes = 0;
+        current = 0;
+        for (; *p && (quoted || (*p != L' ' && *p != L'\t')); ++p) {
+            if (*p == L'"' && backslashes % 2 == 0) {
+                quoted = !quoted;
+                backslashes = 0;
+                continue;
+            }
+            backslashes = *p == L'\\' ? backslashes + 1 : 0;
+            if (i != index)
+                continue;
+            if (field >= 0 && *p == L':')
+                ++current;
+            else if (field < 0 || current == field)
+                *p = L'*';
+        }
+    }
+#endif
+}
+
+// With a prompt flag, '?' requests a prompt instead of being a value. env:NAME reads the
+// environment variable and any other value is masked in the command line after it is copied.
+static bool
+take_secret(SecureBytes& secret, std::string_view value, char *arg, int field, bool hex, bool *prompt = nullptr)
+{
+    if (prompt) {
+        *prompt = !hex && value == "?";
+        if (*prompt) {
+            secret.clear();
+            return true;
+        }
+    }
+    bool literal = !value.empty() && value != "?" && !value.starts_with("env:");
+    if (value.starts_with("env:")) {
+        string name(value.substr(4));
+        const char *var = getenv(name.c_str());
+        if (!var) {
+            LOG_ERROR("Environment variable {} is not set", name);
+            return false;
+        }
+        value = var;
+    }
+    if (hex)
+        secret = fromHex(value);
+    else
+        secret.assign(value.cbegin(), value.cend());
+    if (literal) {
+        hide_argument(arg, field);
+        cerr << "Warning: a secret on the command line is visible to other processes, use ? or env:NAME" << endl;
+    }
+    return true;
+}
+
+// Runs before encryption opens the output file, which a failed encryption removes
+static int
+read_rcpt_secrets(std::vector<libcdoc::RcptInfo>& rcpts, const std::vector<bool>& prompts)
+{
+    for (size_t idx = 0; idx < rcpts.size(); idx++) {
+        libcdoc::RcptInfo& rcpt = rcpts[idx];
+        if (prompts[idx] && !inputSecret(rcpt.secret, rcpt.isPKCS11() ? FORMAT("Enter PIN for recipient {}: ", idx + 1) : FORMAT("Enter password for recipient {}: ", idx + 1))) {
+            LOG_ERROR("Failed to read the secret from standard input");
+            return RESULT_ERROR;
+        }
+        if (rcpt.type == RcptInfo::PASSWORD && rcpt.secret.empty()) {
+            LOG_ERROR("Password for recipient {} is empty", idx + 1);
+            return RESULT_ERROR;
+        }
+    }
+    return RESULT_OK;
 }
 
 // Return the number of arguments consumed or error code
@@ -211,23 +355,45 @@ parse_common(ToolConf& conf, int arg_idx, int argc, char *argv[])
 }
 
 static int
-parse_rcpt(ToolConf& conf, std::vector<libcdoc::RcptInfo>& rcpts, int& arg_idx, int argc, char *argv[])
+parse_rcpt(ToolConf& conf, std::vector<libcdoc::RcptInfo>& rcpts, std::vector<bool>& prompts, int& arg_idx, int argc, char *argv[])
 {
     string_view arg(argv[arg_idx]);
     if ((arg != "--rcpt") || ((arg_idx + 1) >= argc)) return 0;
 
-    vector<string> parts(split(argv[arg_idx + 1]));
+    // Views into argv, so the secret field is not copied before it is masked
+    char *rcpt_arg = argv[arg_idx + 1];
+    vector<string_view> parts;
+    for (auto part : string_view(rcpt_arg) | views::split(':'))
+        parts.emplace_back(part.begin(), part.end());
     if (parts.size() < 3) return RESULT_USAGE;
+    // Every method requires its first field; a failed encryption removes an existing output file
+    if (parts[2].empty()) {
+        LOG_ERROR("Recipient method {} requires a value", parts[1]);
+        return RESULT_USAGE;
+    }
 
     RcptInfo rcpt;
+    bool prompt = false;
     rcpt.label = parts[0];
     string_view method(parts[1]);
+    // The split separated env:NAME in the secret field into two fields
+    size_t secret_field = (method == "pw" || method == "key" || method == "skey") ? 2 :
+        (method == "p11sk" || method == "p11pk" || method == "ncrypt") ? 3 : 0;
+    if (secret_field > 0 && parts.size() > secret_field + 1 && parts[secret_field] == "env") {
+        auto &field = parts[secret_field];
+        field = string_view(field.data(), field.size() + 1 + parts[secret_field + 1].size());
+        parts.erase(parts.begin() + secret_field + 1);
+    }
     if (method == "cert") {
         // label:cert:FILENAME
         if (parts.size() != 3) return RESULT_USAGE;
 
         rcpt.type = RcptInfo::CERT;
         rcpt.cert = readAllBytes(parts[2]);
+        if (rcpt.cert.empty()) {
+            LOG_ERROR("Cannot read certificate from {}", parts[2]);
+            return RESULT_ERROR;
+        }
         rcpt.key_file_name = filesystem::path(parts[2]).filename().string();
     } else if (method == "pkey") {
         // label:pkey:PUBLIC_KEY
@@ -258,7 +424,7 @@ parse_rcpt(ToolConf& conf, std::vector<libcdoc::RcptInfo>& rcpts, int& arg_idx, 
         if (parts.size() != 3) return RESULT_USAGE;
 
         rcpt.type = RcptInfo::SKEY;
-        rcpt.secret = fromHex(parts[2]);
+        if (!take_secret(rcpt.secret, parts[2], rcpt_arg, 2, true)) return RESULT_ERROR;
         if (rcpt.secret.size() != 32) {
             LOG_ERROR("Symmetric key has to be exactly 32 bytes long");
             return RESULT_ERROR;
@@ -268,29 +434,19 @@ parse_rcpt(ToolConf& conf, std::vector<libcdoc::RcptInfo>& rcpts, int& arg_idx, 
         if (parts.size() != 3) return RESULT_USAGE;
 
         rcpt.type = RcptInfo::PASSWORD;
-        rcpt.secret.assign(parts[2].cbegin(), parts[2].cend());
+        if (!take_secret(rcpt.secret, parts[2], rcpt_arg, 2, false, &prompt)) return RESULT_ERROR;
     } else if (method == "p11sk" || method == "p11pk") {
         // label:p11sk:slot[:pin:key_id:key_label]
         rcpt.type = (method == "p11sk") ? RcptInfo::P11_SYMMETRIC : RcptInfo::P11_PKI;
 
         conf.libraryRequired = true;
 
-        size_t last_char_idx;
-        if (parts[2].starts_with("0x")) {
-            rcpt.p11.slot = std::stoll(parts[2].substr(2), &last_char_idx, 16);
-            last_char_idx += 2;
-        } else {
-            rcpt.p11.slot = std::stoll(parts[2], &last_char_idx);
-        }
-        if (last_char_idx < parts[2].size()) {
-            LOG_ERROR("Slot is not a number");
-            return RESULT_USAGE;
-        } else if ((rcpt.p11.slot < 0) || (rcpt.p11.slot > UINT32_MAX)) {
-            LOG_ERROR("Slot is out of range");
+        if (!parse_slot(parts[2], rcpt.p11.slot)) {
+            LOG_ERROR("Slot must be a number from 0 to {}", UINT32_MAX);
             return RESULT_USAGE;
         }
         if (parts.size() > 3) {
-            rcpt.secret.assign(parts[3].cbegin(), parts[3].cend());
+            if (!take_secret(rcpt.secret, parts[3], rcpt_arg, 3, false, &prompt)) return RESULT_ERROR;
             if (parts.size() > 4) {
                 if (!parts[4].empty()) {
                     rcpt.p11.key_id = fromHex(parts[4]);
@@ -308,10 +464,6 @@ parse_rcpt(ToolConf& conf, std::vector<libcdoc::RcptInfo>& rcpts, int& arg_idx, 
         // For debugging
         LOG_DBG("Method: {}", method);
         LOG_DBG("Slot: {}", rcpt.p11.slot);
-        if (!rcpt.secret.empty()) {
-            string str(rcpt.secret.cbegin(), rcpt.secret.cend());
-            LOG_TRACE("Pin: {}", str);
-        }
         if (!rcpt.p11.key_id.empty())
             LOG_DBG("Key ID: {}", toHex(rcpt.p11.key_id));
         if (!rcpt.p11.key_label.empty())
@@ -324,7 +476,7 @@ parse_rcpt(ToolConf& conf, std::vector<libcdoc::RcptInfo>& rcpts, int& arg_idx, 
         if (parts.size() > 2) {
             rcpt.p11.key_label = parts[2];
             if (parts.size() > 3) {
-                rcpt.secret.assign(parts[3].cbegin(), parts[3].cend());
+                if (!take_secret(rcpt.secret, parts[3], rcpt_arg, 3, false)) return RESULT_ERROR;
             }
         }
 
@@ -332,10 +484,6 @@ parse_rcpt(ToolConf& conf, std::vector<libcdoc::RcptInfo>& rcpts, int& arg_idx, 
         // For debugging
         LOG_DBG("Method: {}", method);
         LOG_DBG("Slot: {}", rcpt.p11.slot);
-        if (!rcpt.secret.empty()) {
-            string str(rcpt.secret.cbegin(), rcpt.secret.cend());
-            LOG_TRACE("Pin: {}", str);
-        }
         if (!rcpt.p11.key_id.empty())
             LOG_DBG("Key ID: {}", toHex(rcpt.p11.key_id));
         if (!rcpt.p11.key_label.empty())
@@ -352,16 +500,19 @@ parse_rcpt(ToolConf& conf, std::vector<libcdoc::RcptInfo>& rcpts, int& arg_idx, 
         return RESULT_USAGE;
     }
     rcpts.push_back(std::move(rcpt));
+    prompts.push_back(prompt);
     return 2;
 }
 
 struct LockData {
-    string lock_label;
+    string_view lock_label;
     int lock_idx = -1;
     int64_t slot = -1;
     vector<uint8_t> key_id;
-    string key_label;
+    string_view key_label;
     SecureBytes secret;
+    bool prompt = false;
+    bool pin = false;
 
     int validate(ToolConf& conf) {
         if (lock_idx == 0) {
@@ -378,6 +529,17 @@ struct LockData {
         }
         return RESULT_OK;
     }
+
+    bool read_secret() {
+        if (!prompt || inputSecret(secret, pin ? "Enter decryption PIN: " : "Enter decryption password: "))
+            return true;
+        LOG_ERROR("Failed to read the secret from standard input");
+        return false;
+    }
+
+    RcptInfo recipient() const {
+        return {.type=RcptInfo::LOCK, .label=string(lock_label), .secret=secret, .p11={slot, key_id, string(key_label)}, .lock_idx=lock_idx - 1};
+    }
 };
 
 static int
@@ -391,15 +553,7 @@ parse_key_data(LockData& ldata, const int& arg_idx, int argc, char *argv[])
             return RESULT_USAGE;
         }
         if (arg == "--label_idx" || arg == "--lock-idx") {
-            size_t last_char_idx;
-            string str(argv[arg_idx + 1]);
-            try {
-                ldata.lock_idx = std::stol(str, &last_char_idx);
-            } catch (...) {
-                LOG_ERROR("Invalid lock index");
-                return RESULT_USAGE;
-            }
-            if (last_char_idx < str.size()) {
+            if (!parseInteger(argv[arg_idx + 1], ldata.lock_idx)) {
                 LOG_ERROR("Lock index is not a number");
                 return RESULT_USAGE;
             }
@@ -411,46 +565,25 @@ parse_key_data(LockData& ldata, const int& arg_idx, int argc, char *argv[])
             ldata.lock_label = argv[arg_idx + 1];
         }
         return 2;
-    } else if (arg == "--password" || arg == "--pin") {
+    } else if (arg == "--password" || arg == "--pin" || arg == "--secret" || arg == "--pkey") {
         if ((arg_idx + 1) >= argc) return RESULT_USAGE;
-        string_view s(argv[arg_idx + 1]);
-        ldata.secret.assign(s.cbegin(), s.cend());
-        return 2;
-    } else if (arg == "--secret") {
-        if ((arg_idx + 1) >= argc) return RESULT_USAGE;
-        ldata.secret = fromHex(argv[arg_idx + 1]);
-        if (ldata.secret.empty()) {
-            LOG_ERROR("Secret must be hexadecimal");
-            return RESULT_USAGE;
-        }
-        return 2;
-    } else if (arg == "--pkey") {
-        if ((arg_idx + 1) >= argc) return RESULT_USAGE;
-        ldata.secret = fromHex(argv[arg_idx + 1]);
-        if (ldata.secret.empty()) {
-            LOG_ERROR("Private key must be hexadecimal");
+        bool hex = arg == "--secret" || arg == "--pkey";
+        if (!take_secret(ldata.secret, argv[arg_idx + 1], argv[arg_idx + 1], -1, hex, &ldata.prompt)) return RESULT_ERROR;
+        ldata.pin = arg == "--pin";
+        if (hex && ldata.secret.empty()) {
+            LOG_ERROR("{} must be hexadecimal", arg);
             return RESULT_USAGE;
         }
         return 2;
     } else if (arg == "--pfkey") {
         if ((arg_idx + 1) >= argc) return RESULT_USAGE;
         ldata.secret = readAllBytes(argv[arg_idx + 1]);
+        ldata.prompt = false;
         return 2;
     } else if (arg == "--slot") {
         if ((arg_idx + 1) >= argc) return RESULT_USAGE;
-        string str(argv[arg_idx + 1]);
-        size_t last_char_idx;
-        if (str.starts_with("0x")) {
-            ldata.slot = std::stoll(str.substr(2), &last_char_idx, 16);
-            last_char_idx += 2;
-        } else {
-            ldata.slot = std::stoll(str, &last_char_idx);
-        }
-        if (last_char_idx < str.size()) {
-            LOG_ERROR("Slot is not a number");
-            return RESULT_USAGE;
-        } else if ((ldata.slot < 0) || (ldata.slot > UINT32_MAX)) {
-            LOG_ERROR("Slot must be a positive integer");
+        if (!parse_slot(argv[arg_idx + 1], ldata.slot)) {
+            LOG_ERROR("Slot must be a number from 0 to {}", UINT32_MAX);
             return RESULT_USAGE;
         }
         return 2;
@@ -525,6 +658,7 @@ static int ParseAndEncrypt(int argc, char *argv[])
 
     ToolConf conf;
     std::vector<libcdoc::RcptInfo> rcpts;
+    std::vector<bool> prompts;
 
     //
     // Parse all arguments into ToolConf structure
@@ -535,7 +669,7 @@ static int ParseAndEncrypt(int argc, char *argv[])
         if (result < 0) return result;
         arg_idx += result;
         if (result > 0) continue;
-        result = parse_rcpt(conf, rcpts, arg_idx, argc, argv);
+        result = parse_rcpt(conf, rcpts, prompts, arg_idx, argc, argv);
         if (result < 0) return result;
         arg_idx += result;
         if (result > 0) continue;
@@ -558,12 +692,8 @@ static int ParseAndEncrypt(int argc, char *argv[])
         return result;
     }
 
-    // Ask encryption secrets if needed
-    for (auto idx = 0; idx < rcpts.size(); idx++) {
-        libcdoc::RcptInfo& rcpt = rcpts[idx];
-        if (rcpt.needPassword()) {
-            inputSecret(rcpt.secret, rcpt.isPKCS11() ? FORMAT("Enter PIN for recipient {}: ", idx + 1) : FORMAT("Enter password for recipient {}: ", idx + 1));
-        }
+    if (int result = read_rcpt_secrets(rcpts, prompts); result != RESULT_OK) {
+        return result;
     }
 
     CDocCipher cipher;
@@ -629,13 +759,12 @@ static int ParseAndDecrypt(int argc, char *argv[])
         conf.out = ".";
     }
 
-    // Ask decryption secret if needed
-    if (!ldata.secret.empty() && ldata.secret[0] == '?') {
-        inputSecret(ldata.secret, (ldata.slot >= 0) ? "Enter decryption PIN: " : "Enter decryption password: ");
+    if (!ldata.read_secret()) {
+        return RESULT_ERROR;
     }
 
     CDocCipher cipher;
-    RcptInfo rcpt {.type=RcptInfo::LOCK, .label=ldata.lock_label, .secret=ldata.secret, .p11={ldata.slot, ldata.key_id, ldata.key_label}, .lock_idx=ldata.lock_idx - 1};
+    RcptInfo rcpt = ldata.recipient();
     if (int ret = cipher.Decrypt(conf, rcpt); ret != 0) {
         cerr << "Decryption failed" << endl;
         if (ret == libcdoc::DATA_FORMAT_ERROR)
@@ -651,6 +780,7 @@ static int ParseAndReEncrypt(int argc, char *argv[])
 {
     ToolConf conf;
     std::vector<libcdoc::RcptInfo> rcpts;
+    std::vector<bool> prompts;
     LockData ldata;
 
     int arg_idx = 0;
@@ -663,7 +793,7 @@ static int ParseAndReEncrypt(int argc, char *argv[])
         if (result < 0) return result;
         arg_idx += result;
         if (result > 0) continue;
-        result = parse_rcpt(conf, rcpts, arg_idx, argc, argv);
+        result = parse_rcpt(conf, rcpts, prompts, arg_idx, argc, argv);
         if (result < 0) return result;
         arg_idx += result;
         if (result > 0) continue;
@@ -685,20 +815,15 @@ static int ParseAndReEncrypt(int argc, char *argv[])
         return result;
     }
 
-    // Ask decryption secret if needed
-    if (!ldata.secret.empty() && ldata.secret[0] == '?') {
-        inputSecret(ldata.secret, (ldata.slot >= 0) ? "Enter decryption PIN: " : "Enter decryption password: ");
+    if (!ldata.read_secret()) {
+        return RESULT_ERROR;
     }
-    // Ask encryption secrets if needed
-    for (auto idx = 0; idx < rcpts.size(); idx++) {
-        libcdoc::RcptInfo& rcpt = rcpts[idx];
-        if (rcpt.needPassword()) {
-            inputSecret(rcpt.secret, rcpt.isPKCS11() ? FORMAT("Enter PIN for recipient {}: ", idx + 1) : FORMAT("Enter password for recipient {}: ", idx + 1));
-        }
+    if (int result = read_rcpt_secrets(rcpts, prompts); result != RESULT_OK) {
+        return result;
     }
 
     CDocCipher cipher;
-    RcptInfo rcpt {.type=RcptInfo::LOCK, .label=ldata.lock_label, .secret=ldata.secret, .p11={ldata.slot, ldata.key_id, ldata.key_label}, .lock_idx=ldata.lock_idx - 1};
+    RcptInfo rcpt = ldata.recipient();
     if (int ret = cipher.ReEncrypt(conf, rcpt, rcpts); ret != 0) {
         cerr << "Re-encryption failed" << std::endl;
         if (ret == libcdoc::DATA_FORMAT_ERROR)
@@ -717,7 +842,7 @@ static int ParseAndReEncrypt(int argc, char *argv[])
 static int ParseAndGetLocks(int argc, char *argv[])
 {
     ToolConf conf;
-    std::string container;
+    string_view container;
 
     //
     // Parse all arguments into ToolConf structure
@@ -739,7 +864,8 @@ static int ParseAndGetLocks(int argc, char *argv[])
     if (container.empty()) return RESULT_USAGE;
 
     CDocCipher cipher;
-    cipher.Locks(container.c_str());
+    // container points into argv and is null-terminated
+    cipher.Locks(container.data());
     return 0;
 }
 
