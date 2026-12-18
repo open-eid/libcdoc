@@ -81,6 +81,9 @@ print_usage(ostream& ofs)
     ofs << endl;
     ofs << "Common arguments:" << endl;
     ofs << "  --library                 - path to the PKCS11 library to be used" << endl;
+#ifdef _WIN32
+    ofs << "                              A name is searched in the tool directory and System32; for other locations give the full path." << endl;
+#endif
     ofs << "  --server ID URL(S)        - specifies a key or share server. The recipient key will be stored in server instead of in the document." << endl;
     ofs << "                              for key server the url is either fetch or send url. For share server it is comma-separated list of share server urls." << endl;
     ofs << "  --accept FILENAME         - keyserver certificate file (in der encoding)" << endl;

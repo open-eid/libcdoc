@@ -1,8 +1,7 @@
 // SPDX-FileCopyrightText: Estonian Information System Authority
 // SPDX-License-Identifier: LGPL-2.1-or-later
 
-#ifndef __PKCS11_BACKEND_H__
-#define __PKCS11_BACKEND_H__
+#pragma once
 
 #include <cdoc/CryptoBackend.h>
 
@@ -26,10 +25,13 @@ struct CDOC_EXPORT PKCS11Backend : public CryptoBackend {
     /**
      * @brief Construct a new PKCS11Backend object
      * 
-     * @param path a path to PKCS11 library to use (usually .so or .dll depending on operating system)
+     * @param path name or full path of the PKCS11 library to use (usually .so or .dll depending on operating system).
+     * On Windows a name is searched for only in the application directory, System32 and directories added with
+     * AddDllDirectory, not in the working directory or PATH. With a full path, the library's directory is also
+     * searched for its dependencies.
      */
-	PKCS11Backend(const std::string &path);
-	~PKCS11Backend();
+    explicit PKCS11Backend(const std::string &path);
+    ~PKCS11Backend() override;
 
     /**
      * @brief find all certificates with given label
@@ -130,10 +132,10 @@ struct CDOC_EXPORT PKCS11Backend : public CryptoBackend {
      * @param priv whether to connect to private or secret key
      * @return error code or OK
      */
-    virtual result_t connectToKey(int idx, bool priv) { return NOT_IMPLEMENTED; };
+    virtual result_t connectToKey(int idx, bool priv) { return NOT_IMPLEMENTED; }
 
     virtual result_t deriveECDH1(std::vector<uint8_t>& dst, const std::vector<uint8_t> &public_key, unsigned int idx) override;
-    virtual result_t decryptRSA(std::vector<uint8_t>& dst, const std::vector<uint8_t> &data, bool oaep, unsigned int idxl) override;
+    virtual result_t decryptRSA(std::vector<uint8_t>& dst, const std::vector<uint8_t> &data, bool oaep, unsigned int idx) override;
     virtual result_t extractHKDF(std::vector<uint8_t>& kek, const std::vector<uint8_t>& salt, const std::vector<uint8_t>& pw_salt, int32_t kdf_iter, unsigned int idx) override;
     virtual result_t sign(std::vector<uint8_t>& dst, HashAlgorithm algorithm, const std::vector<uint8_t> &digest, unsigned int idx) override;
 private:
@@ -142,5 +144,3 @@ private:
 };
 
 } // namespace libcdoc
-
-#endif // PKCS11BACKEND_H
