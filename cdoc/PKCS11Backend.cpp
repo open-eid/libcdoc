@@ -8,17 +8,11 @@
 
 #include "pkcs11.h"
 
-#if defined(_WIN32) || defined(_WIN64)
-#include <IntSafe.h>
-#endif
-
-#define OPENSSL_SUPPRESS_DEPRECATED
-
 #include <openssl/asn1.h>
 #include <openssl/ec.h>
-#include <openssl/evp.h>
 #include <openssl/objects.h>
 
+#include <array>
 #include <functional>
 
 #ifdef _WIN32
@@ -29,9 +23,8 @@
 
 struct CDOC_NO_EXPORT libcdoc::PKCS11Backend::Private
 {
-public:
-    int login(int slot, const std::vector<uint8_t>& pin);
-	int logout();
+    result_t login(int slot, const std::vector<uint8_t>& pin);
+    void logout();
 	std::vector<CK_BYTE> attribute(CK_SESSION_HANDLE session, CK_OBJECT_HANDLE obj, CK_ATTRIBUTE_TYPE type) const;
 
     std::vector<CK_OBJECT_HANDLE> findObjects(CK_SESSION_HANDLE session, CK_OBJECT_CLASS cls, const std::vector<CK_BYTE> &id, const std::string& label, const std::function<bool(CK_SESSION_HANDLE, CK_OBJECT_HANDLE)> &validate) const;
@@ -39,101 +32,102 @@ public:
 
 
 #ifdef _WIN32
-	bool load(const std::string &driver)
+    CK_C_GetFunctionList load(const std::string &driver)
 	{
 #if WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP)
-        return (h = LoadLibraryW(std::filesystem::path(encodeName(driver)).c_str())) != 0;
+        // LoadLibraryW would also search the working directory and PATH for a driver name
+        const std::filesystem::path path(encodeName(driver));
+        DWORD flags = LOAD_LIBRARY_SEARCH_DEFAULT_DIRS;
+        if(path.is_absolute())
+            flags |= LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR;
+        h = LoadLibraryExW(path.c_str(), nullptr, flags);
+        return h ? CK_C_GetFunctionList(GetProcAddress(h, "C_GetFunctionList")) : nullptr;
 #else
-		return false;
+        return nullptr;
 #endif
 	}
 
-	void* resolve(const char *symbol) const
-	{ return h ? (void*)GetProcAddress(h, symbol) : nullptr; }
-
-	void unload()
-	{ if(h) FreeLibrary(h); h = {}; }
-
-	HINSTANCE h {};
+    HMODULE h {};
 #else
-	bool load(const std::string &driver) {
-		return (h = dlopen(driver.c_str(), RTLD_LAZY));
-	}
-
-	void *resolve(const char *symbol) const {
-		return h ? dlsym(h, symbol) : nullptr;
-	}
-
-	void unload() {
-		if(h) dlclose(h); h = {};
+    CK_C_GetFunctionList load(const std::string &driver) {
+        h = dlopen(driver.c_str(), RTLD_LAZY);
+        return h ? CK_C_GetFunctionList(dlsym(h, "C_GetFunctionList")) : nullptr;
 	}
 
 	void *h {};
 #endif
 
+    // Also unloads a driver that the constructor failed to initialize
+    ~Private() {
+        if(h)
+#ifdef _WIN32
+            FreeLibrary(h);
+#else
+            dlclose(h);
+#endif
+    }
+
 	CK_FUNCTION_LIST *f {};
 	CK_SESSION_HANDLE session = CK_INVALID_HANDLE;
 	CK_OBJECT_HANDLE key = CK_INVALID_HANDLE;
+    // C_Logout would also end a login that another session of this application made
+    bool owns_login = false;
 };
 
-int
+libcdoc::result_t
 libcdoc::PKCS11Backend::Private::login(int slot, const std::vector<uint8_t>& pin)
 {
 	if (!f || session) return PKCS11_ERROR;
-	unsigned long result = f->C_OpenSession(slot, CKF_SERIAL_SESSION, nullptr, nullptr, &session);
+    CK_RV result = f->C_OpenSession(slot, CKF_SERIAL_SESSION, nullptr, nullptr, &session);
 	if(result != CKR_OK) {
-        LOG_DBG("PKCS11:C_OpenSession failed, error code: {0:X} ({0:d})", result);
+        LOG_DBG("PKCS11: C_OpenSession failed, error code: {0:X} ({0:d})", result);
+        session = CK_INVALID_HANDLE;
 		return PKCS11_ERROR;
 	}
 	if (!pin.empty()) {
         result = f->C_Login(session, CKU_USER, CK_BYTE_PTR(pin.data()), CK_ULONG(pin.size()));
 		switch(result) {
         case CKR_OK:
-            LOG_DBG("PKCS11:C_Login OK");
-			break;
-		case CKR_USER_ALREADY_LOGGED_IN:
-            LOG_DBG("PKCS11:C_Login USER_ALREADY_LOGGED_IN");
-			break;
-		case CKR_CANCEL:
-		case CKR_FUNCTION_CANCELED:
-            LOG_DBG("PKCS11:C_Login CANCELED");
-			// N21: CKR_CANCEL/CKR_FUNCTION_CANCELED mean the login was
-			// aborted; the session is not authenticated. Close it and
-			// return an error instead of falling through as success.
-			f->C_CloseSession(session);
-			session = CK_INVALID_HANDLE;
-			return PKCS11_ERROR;
-		default:
-            LOG_DBG("PKCS11:C_Login {}", result);
-			f->C_CloseSession(session);
-			session = CK_INVALID_HANDLE;
-			return PKCS11_ERROR;
-		}
+            LOG_DBG("PKCS11: C_Login OK");
+            owns_login = true;
+            break;
+        case CKR_USER_ALREADY_LOGGED_IN:
+            LOG_DBG("PKCS11: C_Login USER_ALREADY_LOGGED_IN");
+            break;
+        default:
+            LOG_DBG("PKCS11: C_Login {}", result);
+            f->C_CloseSession(session);
+            session = CK_INVALID_HANDLE;
+            return PKCS11_ERROR;
+        }
 	}
     return OK;
 }
 
-int
+void
 libcdoc::PKCS11Backend::Private::logout()
 {
-	if (!f || !session) return PKCS11_ERROR;
-	f->C_Logout(session);
+    if (!f || !session) return;
+    if (owns_login)
+        f->C_Logout(session);
+    owns_login = false;
 	f->C_CloseSession(session);
 	session = CK_INVALID_HANDLE;
 	key = CK_INVALID_HANDLE;
-    return OK;
 }
 
 std::vector<CK_BYTE>
 libcdoc::PKCS11Backend::Private::attribute(CK_SESSION_HANDLE session, CK_OBJECT_HANDLE obj, CK_ATTRIBUTE_TYPE type) const
 {
 	CK_ATTRIBUTE attr { type, nullptr, 0 };
-	if(f->C_GetAttributeValue(session, obj, &attr, 1) != CKR_OK)
+    if(f->C_GetAttributeValue(session, obj, &attr, 1) != CKR_OK ||
+        attr.ulValueLen == CK_UNAVAILABLE_INFORMATION || !attr.ulValueLen)
 		return {};
 	std::vector<CK_BYTE> value(size_t(attr.ulValueLen));
 	attr.pValue = value.data();
-	if(f->C_GetAttributeValue(session, obj, &attr, 1) != CKR_OK)
+    if(f->C_GetAttributeValue(session, obj, &attr, 1) != CKR_OK || attr.ulValueLen > value.size())
 		return {};
+    value.resize(size_t(attr.ulValueLen));
 	return value;
 }
 
@@ -156,24 +150,28 @@ libcdoc::PKCS11Backend::Private::findObjects(CK_SESSION_HANDLE session, CK_OBJEC
         LOG_DBG("PKCS11: C_FindObjectsInit {}", err);
 		return {};
 	}
-    CK_ULONG count = 32;
-	std::vector<CK_OBJECT_HANDLE> result(count);
-	err = f->C_FindObjects(session, result.data(), CK_ULONG(result.size()), &count);
-	if(err != CKR_OK) {
-        LOG_DBG("PKCS11: C_FindObjects {}", err);
-		result.clear();
-	} else {
-		result.resize(count);
-	}
-    f->C_FindObjectsFinal(session);
-    if (validate) {
-        std::vector<CK_OBJECT_HANDLE> tmp;
-        for (auto obj : result) {
-            if (validate(session, obj)) tmp.push_back(obj);
+    // Bounds the search when a driver never reports the end of the results
+    constexpr size_t max_objects = 1024;
+    std::vector<CK_OBJECT_HANDLE> result;
+    std::array<CK_OBJECT_HANDLE, 32> batch;
+    for(CK_ULONG count = 0; result.size() < max_objects;) {
+        const auto capacity = CK_ULONG(std::min(batch.size(), max_objects - result.size()));
+        err = f->C_FindObjects(session, batch.data(), capacity, &count);
+        if(err != CKR_OK || count > capacity) {
+            LOG_DBG("PKCS11: C_FindObjects {}", err);
+            result.clear();
+            break;
         }
-        result = std::move(tmp);
-    }
-	return result;
+        if(!count)
+            break;
+        result.insert(result.end(), batch.begin(), batch.begin() + count);
+	}
+    if(result.size() >= max_objects)
+        LOG_WARN("PKCS11: object search stopped after {} objects", result.size());
+    f->C_FindObjectsFinal(session);
+    if (validate)
+        std::erase_if(result, [&](CK_OBJECT_HANDLE obj) { return !validate(session, obj); });
+    return result;
 }
 
 std::vector<libcdoc::PKCS11Backend::Handle>
@@ -183,72 +181,48 @@ libcdoc::PKCS11Backend::Private::findAllObjects(CK_OBJECT_CLASS klass, const std
 	CK_ULONG size = 0;
 	if(f->C_GetSlotList(true, nullptr, &size) != CKR_OK) return {};
 	std::vector<CK_SLOT_ID> slots(size);
-	if(size && f->C_GetSlotList(true, slots.data(), &size) != CKR_OK) return {};
+    if(size && (f->C_GetSlotList(true, slots.data(), &size) != CKR_OK || size > slots.size())) return {};
+    slots.resize(size);
 
 	std::vector<libcdoc::PKCS11Backend::Handle> objs;
 	// Iterate over all found slots
-	CK_SESSION_HANDLE session = CK_INVALID_HANDLE;
 	for(const CK_SLOT_ID &slot: slots) {
-		if(session) f->C_CloseSession(session);
+        CK_SESSION_HANDLE session = CK_INVALID_HANDLE;
 		if(f->C_OpenSession(slot, CKF_SERIAL_SESSION, nullptr, nullptr, &session) != CKR_OK) continue;
         for(CK_OBJECT_HANDLE obj: findObjects(session, klass, id, label, validate)) {
             std::vector<CK_BYTE> obj_id = attribute(session, obj, CKA_ID);
-            if (!id.empty()) {
-                std::vector<uint8_t> uv(obj_id.cbegin(), obj_id.cend());
-                if (uv != id) continue;
-            }
+            if (!id.empty() && obj_id != id) continue;
             if (!label.empty()) {
                 std::vector<CK_BYTE> v = attribute(session, obj, CKA_LABEL);
-                if (label.compare(0, label.size(), (const char *) v.data(), v.size())) continue;
+                if (label != std::string_view((const char *) v.data(), v.size())) continue;
             }
             // Id and label match
             if (obj_id.empty()) continue;
-            objs.push_back({(uint32_t) slot, std::vector<uint8_t>(obj_id.cbegin(), obj_id.cend())});
+            objs.push_back({(uint32_t) slot, std::move(obj_id)});
 		}
+        f->C_CloseSession(session);
 	}
-	if(session) f->C_CloseSession(session);
-	return std::move(objs);
+    return objs;
 }
 
-/*
- * Loads PKCS#11 token.
- *
- * @param path full path to the PKCS#11 driver (e.g. /usr/lib/opensc-pkcs11.so)
- * @param password token password
- */
 libcdoc::PKCS11Backend::PKCS11Backend(const std::string &driver)
 	: d(nullptr)
 {
 	std::unique_ptr<Private> p = std::make_unique<Private>();
-	if(!p->load(driver)) return;
-    LOG_DBG("PKCS11: driver loaded");
-	CK_C_GetFunctionList l = CK_C_GetFunctionList(p->resolve("C_GetFunctionList"));
-	if (!l || l(&p->f) != CKR_OK || !p->f) return;
-    LOG_DBG("PKCS11: function list loaded");
-	unsigned long result = p->f->C_Initialize(nullptr);
-	if (result != CKR_OK) {
-        LOG_DBG("PKCS11: C_Initialize {}", result);
-		return;
-	}
+    // dlopen would return the main program for an empty path
+    if (auto l = driver.empty() ? nullptr : p->load(driver);
+        !l || l(&p->f) != CKR_OK || !p->f || p->f->C_Initialize(nullptr) != CKR_OK) {
+        LOG_DBG("PKCS11: failed to load driver {}", driver);
+        return;
+    }
     LOG_DBG("PKCS11: C_Initialize OK");
 	d = std::move(p);
 }
 
 libcdoc::PKCS11Backend::~PKCS11Backend()
 {
-	if (!d) return;
-	if(d->f) {
-		d->f->C_Finalize(nullptr);
-		d->f = nullptr;
-	}
-#ifdef _WIN32
-	if(d->h) FreeLibrary(d->h);
-#else
-    if(d->h)
-    {
-        dlclose(d->h);
-    }
-#endif
+    if (d)
+        d->f->C_Finalize(nullptr);
 }
 
 std::vector<libcdoc::PKCS11Backend::Handle>
@@ -271,10 +245,7 @@ libcdoc::PKCS11Backend::findCertificates(const std::vector<uint8_t>& public_key)
     if(!d) return {};
     return d->findAllObjects(CKO_CERTIFICATE, {}, {}, [&](CK_SESSION_HANDLE session, CK_OBJECT_HANDLE object){
         std::vector<uint8_t> val = d->attribute(session, object, CKA_VALUE);
-        if (val.empty()) return false;
-        Certificate cert(val);
-        std::vector<uint8_t> cert_key = cert.getPublicKey();
-        return cert_key == public_key;
+        return !val.empty() && Certificate(val).getPublicKey() == public_key;
     });
 }
 
@@ -288,7 +259,7 @@ libcdoc::PKCS11Backend::useSecretKey(int slot, const std::vector<uint8_t>& pin, 
     }
     std::vector<CK_OBJECT_HANDLE> handles = d->findObjects(d->session, CKO_SECRET_KEY, id, label, nullptr);
     LOG_DBG("PKCS11: useSecretKey id={}; label={}; found {} keys", toHex(id), label, handles.size());
-    if (handles.empty() || (handles.size() != 1)) {
+    if (handles.size() != 1) {
     	d->logout();
         return CRYPTO_ERROR;
     }
@@ -326,7 +297,7 @@ libcdoc::PKCS11Backend::getCertificate(std::vector<uint8_t>& val, int slot, cons
     }
     std::vector<CK_OBJECT_HANDLE> handles = d->findObjects(d->session, CKO_CERTIFICATE, id, label, nullptr);
     LOG_DBG("PKCS11: getCertificate id={}; label={}; found {} certificates", toHex(id), label, handles.size());
-    if (handles.empty() || (handles.size() != 1)) {
+    if (handles.size() != 1) {
     	d->logout();
         return CRYPTO_ERROR;
     }
@@ -350,99 +321,52 @@ libcdoc::PKCS11Backend::getPublicKey(std::vector<uint8_t>& val, int slot, const 
         if (result != OK) return result;
     }
     std::vector<CK_OBJECT_HANDLE> handles = d->findObjects(d->session, CKO_PUBLIC_KEY, id, label, nullptr);
-    LOG_DBG("PKCS11: usePublicKey id={}; label={}; found {} objects", toHex(id), label, handles.size());
-	if (handles.empty() || (handles.size() != 1)) {
+    LOG_DBG("PKCS11: getPublicKey id={}; label={}; found {} objects", toHex(id), label, handles.size());
+    if (handles.size() != 1) {
     	d->logout();
         return CRYPTO_ERROR;
     }
 	CK_OBJECT_HANDLE handle = handles[0];
 	std::vector<uint8_t> v = d->attribute(d->session, handle, CKA_KEY_TYPE);
-	if (v.empty()) {
-        LOG_DBG("PKCS11: getValue CKA_KEY_TYPE error");
+    if (v.size() != sizeof(CK_KEY_TYPE)) {
+        LOG_DBG("PKCS11: getPublicKey CKA_KEY_TYPE error");
     	d->logout();
 		return CRYPTO_ERROR;
 	}
-	if (*((CK_KEY_TYPE *) v.data()) != CKK_EC)
-        return libcdoc::NOT_IMPLEMENTED;
-    v = d->attribute(d->session, handle, CKA_EC_PARAMS);
-	if (v.empty()) {
-        LOG_DBG("PKCS11: getValue CKA_EC_PARAMS error");
-    	d->logout();
-		return CRYPTO_ERROR;
-	}
-    std::vector<uint8_t> w = d->attribute(d->session, handle, CKA_EC_POINT);
-    if (w.empty()) {
-        LOG_DBG("PKCS11: getValue CKA_EC_POINT empty");
+    if (*((CK_KEY_TYPE *) v.data()) != CKK_EC) {
         d->logout();
+        return libcdoc::NOT_IMPLEMENTED;
+    }
+    std::vector<uint8_t> params = d->attribute(d->session, handle, CKA_EC_PARAMS);
+    std::vector<uint8_t> point = d->attribute(d->session, handle, CKA_EC_POINT);
+    d->logout();
+    const uint8_t *p = params.data();
+    auto curve = make_unique_ptr<ASN1_OBJECT_free>(d2i_ASN1_OBJECT(nullptr, &p, long(params.size())));
+    int nid = curve ? OBJ_obj2nid(curve.get()) : NID_undef;
+    if (nid == NID_undef) {
+        LOG_DBG("PKCS11: CKA_EC_PARAMS is not a named curve");
         return CRYPTO_ERROR;
     }
-    const uint8_t *p = v.data();
-    EC_GROUP *group = d2i_ECPKParameters(nullptr, &p, v.size());
+    auto group = make_unique_ptr<EC_GROUP_free>(EC_GROUP_new_by_curve_name(nid));
     if (!group) {
-        LOG_DBG("PKCS11: getValue d2i_ECPKParameters error");
-    	d->logout();
+        LOG_DBG("PKCS11: unsupported curve {}", nid);
         return CRYPTO_ERROR;
     }
-    EC_POINT *pub_key_point = EC_POINT_new(group);
-    if (!pub_key_point) {
-        EC_GROUP_free(group);
-        return CRYPTO_ERROR;
-    }
-    // CKA_EC_POINT is DER-encoded per PKCS#11: an OCTET STRING TLV wrapping
-    // the ANSI X9.62 point. Parse the TLV with ASN1_get_object to extract the
-    // payload rather than blindly skipping 2 bytes (wrong for lengths >= 128,
-    // and wrong for tokens that omit the TLV and return raw point bytes).
-    const uint8_t *point_buf = nullptr;
-    long point_len = 0;
-    bool parsed = false;
-    {
-        const unsigned char *pp = w.data();
-        long plen = long(w.size());
-        int ptag = 0, pclass = 0;
-        long payload_len = 0;
-        int ret = ASN1_get_object(&pp, &payload_len, &ptag, &pclass, plen);
-        if (ret >= 0 && ptag == V_ASN1_OCTET_STRING && pclass == V_ASN1_UNIVERSAL
-                && payload_len > 0 && (pp + payload_len) <= (w.data() + plen)) {
-            point_buf = pp;
-            point_len = payload_len;
-            parsed = true;
+    // PKCS#11 wraps the point in an OCTET STRING, some tokens return it raw. A raw uncompressed
+    // point also starts with 0x04 and can parse as DER, so it is recognized by its length.
+    const size_t raw_size = 1 + 2 * ((size_t(EC_GROUP_get_degree(group.get())) + 7) / 8);
+    if (point.size() != raw_size && !point.empty() && point[0] == V_ASN1_OCTET_STRING) {
+        p = point.data();
+        if (auto wrapped = make_unique_ptr<ASN1_OCTET_STRING_free>(d2i_ASN1_OCTET_STRING(nullptr, &p, long(point.size())));
+            wrapped && p == point.data() + point.size()) {
+            const uint8_t *data = ASN1_STRING_get0_data(wrapped.get());
+            point.assign(data, data + ASN1_STRING_length(wrapped.get()));
         }
     }
-    if (!parsed) {
-        // Fallback: some tokens return raw point bytes (0x04 || x || y)
-        // without DER OCTET STRING wrapping.
-        point_buf = w.data();
-        point_len = long(w.size());
-    }
-    if (EC_POINT_oct2point(group, pub_key_point, point_buf, size_t(point_len), NULL) != 1) {
-        LOG_DBG("PKCS11: EC_POINT_oct2point error");
-        EC_POINT_free(pub_key_point);
-        EC_GROUP_free(group);
-        return CRYPTO_ERROR;
-    }
-    // Associate the Point with an EC_KEY: Finally, set up an EC_KEY structure and assign the point as the public key.
-    EC_KEY *key = EC_KEY_new();
-    if (!key) {
-        EC_POINT_free(pub_key_point);
-        EC_GROUP_free(group);
-        return CRYPTO_ERROR;
-    }
-    EC_KEY_set_group(key, group);
-    EC_KEY_set_public_key(key, pub_key_point);
-    EVP_PKEY *evp_pkey = EVP_PKEY_new();
-    if (!evp_pkey) {
-        EC_KEY_free(key);
-        EC_POINT_free(pub_key_point);
-        EC_GROUP_free(group);
-        return CRYPTO_ERROR;
-    }
-    EVP_PKEY_assign_EC_KEY(evp_pkey, key);
-    val = Crypto::toPublicKeyDerLong(evp_pkey);
-    EVP_PKEY_free(evp_pkey);
-    EC_POINT_free(pub_key_point);
-    EC_GROUP_free(group);
-	d->logout();
-    return OK;
+    auto key = Crypto::fromECPublicKeyDer(point, nid);
+    if (!key) return CRYPTO_ERROR;
+    val = Crypto::toPublicKeyDerLong(key.get());
+    return val.empty() ? CRYPTO_ERROR : OK;
 }
 
 libcdoc::result_t
@@ -479,7 +403,8 @@ libcdoc::PKCS11Backend::decryptRSA(std::vector<uint8_t> &dst, const std::vector<
             return CRYPTO_ERROR;
         }
         std::vector<uint8_t> em(size_t(em_size), 0);
-        if (d->f->C_Decrypt(d->session, CK_CHAR_PTR(data.data()), CK_ULONG(data.size()), em.data(), &em_size) != CKR_OK) {
+        if (d->f->C_Decrypt(d->session, CK_CHAR_PTR(data.data()), CK_ULONG(data.size()), em.data(), &em_size) != CKR_OK ||
+            em_size > em.size()) {
             libcdoc::cleanse(em);
             d->logout();
             return CRYPTO_ERROR;
@@ -499,18 +424,19 @@ libcdoc::PKCS11Backend::decryptRSA(std::vector<uint8_t> &dst, const std::vector<
     }
 
     CK_RSA_PKCS_OAEP_PARAMS params { CKM_SHA256, CKG_MGF1_SHA256, 0, nullptr, 0 };
-    auto mech = oaep ? CK_MECHANISM{ CKM_RSA_PKCS_OAEP, &params, sizeof(params) } : CK_MECHANISM{ CKM_RSA_PKCS, nullptr, 0 };
+    CK_MECHANISM mech { CKM_RSA_PKCS_OAEP, &params, sizeof(params) };
     if(d->f->C_DecryptInit(d->session, &mech, d->key) != CKR_OK) {
         d->logout();
         return CRYPTO_ERROR;
     }
     CK_ULONG size = 0;
-    if(d->f->C_Decrypt(d->session, CK_CHAR_PTR(data.data()), CK_ULONG(data.size()), 0, &size) != CKR_OK) {
+    if(d->f->C_Decrypt(d->session, CK_CHAR_PTR(data.data()), CK_ULONG(data.size()), nullptr, &size) != CKR_OK) {
         d->logout();
         return CRYPTO_ERROR;
     }
     dst.resize(size);
-    if(d->f->C_Decrypt(d->session, CK_CHAR_PTR(data.data()), CK_ULONG(data.size()), dst.data(), &size) != CKR_OK) {
+    if(d->f->C_Decrypt(d->session, CK_CHAR_PTR(data.data()), CK_ULONG(data.size()), dst.data(), &size) != CKR_OK ||
+        size > dst.size()) {
         // Always logout - failing to do so would leak the open session and
         // (worse) reveal whether the second C_Decrypt failed for "padding"
         // vs another reason via observable side-effects on the next call.
@@ -528,11 +454,11 @@ libcdoc::result_t
 libcdoc::PKCS11Backend::deriveECDH1(std::vector<uint8_t>& dst, const std::vector<uint8_t> &public_key, unsigned int idx)
 {
 	if(!d) return CRYPTO_ERROR;
+    // The key length below is taken from the uncompressed point
+    if (public_key.empty()) return INVALID_PARAMS;
 
     int result = connectToKey(idx, true);
     if (result != OK) return result;
-
-	std::vector<uint8_t> sharedSecret;
 
 	CK_ECDH1_DERIVE_PARAMS ecdh_parms = { CKD_NULL, 0, nullptr, CK_ULONG(public_key.size()), CK_BYTE_PTR(public_key.data()) };
 	CK_MECHANISM mech = { CKM_ECDH1_DERIVE, &ecdh_parms, sizeof(CK_ECDH1_DERIVE_PARAMS) };
@@ -541,24 +467,24 @@ libcdoc::PKCS11Backend::deriveECDH1(std::vector<uint8_t>& dst, const std::vector
 	CK_OBJECT_CLASS newkey_class = CKO_SECRET_KEY;
 	CK_KEY_TYPE newkey_type = CKK_GENERIC_SECRET;
     CK_ULONG value_len = (public_key.size() - 1) / 2;
-    std::array newkey_template{
-        CK_ATTRIBUTE{CKA_TOKEN, &_false, sizeof(_false)},
-        CK_ATTRIBUTE{CKA_CLASS, &newkey_class, sizeof(newkey_class)},
-        CK_ATTRIBUTE{CKA_KEY_TYPE, &newkey_type, sizeof(newkey_type)},
-        CK_ATTRIBUTE{CKA_SENSITIVE, &_false, sizeof(_false)},
-        CK_ATTRIBUTE{CKA_EXTRACTABLE, &_true, sizeof(_true)},
-        CK_ATTRIBUTE{CKA_VALUE_LEN, &value_len, sizeof(value_len)},
-	};
+    auto newkey_template = std::to_array<CK_ATTRIBUTE>({
+        {CKA_TOKEN, &_false, sizeof(_false)},
+        {CKA_CLASS, &newkey_class, sizeof(newkey_class)},
+        {CKA_KEY_TYPE, &newkey_type, sizeof(newkey_type)},
+        {CKA_SENSITIVE, &_false, sizeof(_false)},
+        {CKA_EXTRACTABLE, &_true, sizeof(_true)},
+        {CKA_VALUE_LEN, &value_len, sizeof(value_len)},
+    });
 	CK_OBJECT_HANDLE newkey = CK_INVALID_HANDLE;
-	unsigned long p11result = d->f->C_DeriveKey(d->session, &mech, d->key, newkey_template.data(), CK_ULONG(newkey_template.size()), &newkey);
+    CK_RV p11result = d->f->C_DeriveKey(d->session, &mech, d->key, newkey_template.data(), CK_ULONG(newkey_template.size()), &newkey);
 	if(p11result != CKR_OK) {
-        LOG_DBG("PKCS11:deriveECDH1() C_DeriveKey {}", p11result);
+        LOG_DBG("PKCS11: deriveECDH1() C_DeriveKey {}", p11result);
 		d->logout();
 		return CRYPTO_ERROR;
 	}
 
     dst = d->attribute(d->session, newkey, CKA_VALUE);
-    LOG_TRACE_KEY("PKCS11:deriveECDH1() derived key: {}", dst);
+    LOG_TRACE_KEY("PKCS11: deriveECDH1() derived key: {}", dst);
 	d->logout();
     return dst.empty() ? CRYPTO_ERROR : OK;
 }
@@ -573,40 +499,46 @@ libcdoc::PKCS11Backend::extractHKDF(std::vector<uint8_t>& kek, const std::vector
     int result = connectToKey(idx, false);
     if (result != OK) return result;
 
-	CK_HKDF_PARAMS hkdf_params = {
-		1, // bExtract
-		0, // bExpand
-		CKM_SHA256, // prfHashMechanism
-		CKF_HKDF_SALT_DATA, // ulSaltType
-		(CK_BYTE_PTR) salt.data(), // pSalt
-		(CK_ULONG) salt.size(), // ulSaltLen
-		0, // hSaltKey
-		nullptr, // pInfo
-		0 // ulInfoLen
-	};
+    CK_HKDF_PARAMS hkdf_params {
+        .bExtract = CK_TRUE,
+        .bExpand = CK_FALSE,
+        .prfHashMechanism = CKM_SHA256,
+        .ulSaltType = CKF_HKDF_SALT_DATA,
+        .pSalt = CK_BYTE_PTR(salt.data()),
+        .ulSaltLen = CK_ULONG(salt.size()),
+        .hSaltKey = CK_INVALID_HANDLE,
+        .pInfo = nullptr,
+        .ulInfoLen = 0,
+    };
 	CK_MECHANISM mech = {
 		CKM_HKDF_DERIVE,
 		&hkdf_params,
 		sizeof(CK_HKDF_PARAMS)
 	};
 	CK_BBOOL _false = CK_FALSE;
+    CK_BBOOL _true = CK_TRUE;
 	CK_OBJECT_CLASS newkey_class = CKO_SECRET_KEY;
 	CK_KEY_TYPE newkey_type = CKK_GENERIC_SECRET;
-	std::vector<CK_ATTRIBUTE> newkey_template{
-		{CKA_TOKEN, &_false, sizeof(_false)},
-		{CKA_CLASS, &newkey_class, sizeof(newkey_class)},
-		{CKA_KEY_TYPE, &newkey_type, sizeof(newkey_type)},
-	};
+    // The SHA-256 PRK; like in deriveECDH1, tokens release its value only with these attributes
+    CK_ULONG value_len = 32;
+    auto newkey_template = std::to_array<CK_ATTRIBUTE>({
+        {CKA_TOKEN, &_false, sizeof(_false)},
+        {CKA_CLASS, &newkey_class, sizeof(newkey_class)},
+        {CKA_KEY_TYPE, &newkey_type, sizeof(newkey_type)},
+        {CKA_SENSITIVE, &_false, sizeof(_false)},
+        {CKA_EXTRACTABLE, &_true, sizeof(_true)},
+        {CKA_VALUE_LEN, &value_len, sizeof(value_len)},
+    });
 	CK_OBJECT_HANDLE newkey = CK_INVALID_HANDLE;
-	unsigned long p11result = d->f->C_DeriveKey(d->session, &mech, d->key, newkey_template.data(), CK_ULONG(newkey_template.size()), &newkey);
+    CK_RV p11result = d->f->C_DeriveKey(d->session, &mech, d->key, newkey_template.data(), CK_ULONG(newkey_template.size()), &newkey);
 	if(p11result != CKR_OK) {
-        LOG_DBG("PKCS11:extractHKDF() C_DeriveKey {}", p11result);
+        LOG_DBG("PKCS11: extractHKDF() C_DeriveKey {}", p11result);
 		d->logout();
 		return CRYPTO_ERROR;
 	}
 
     kek = d->attribute(d->session, newkey, CKA_VALUE);
-    LOG_TRACE_KEY("PKCS11:extractHKDF() derived key: {}", kek);
+    LOG_TRACE_KEY("PKCS11: extractHKDF() derived key: {}", kek);
 	d->logout();
     return kek.empty() ? CRYPTO_ERROR : OK;
 }
@@ -619,9 +551,17 @@ libcdoc::PKCS11Backend::sign(std::vector<uint8_t>& dst, HashAlgorithm algorithm,
     int result = connectToKey(idx, true);
     if (result != OK) return result;
 
-    CK_KEY_TYPE keyType = CKK_RSA;
+    CK_KEY_TYPE keyType {};
     CK_ATTRIBUTE attribute { CKA_KEY_TYPE, &keyType, sizeof(keyType) };
-    d->f->C_GetAttributeValue(d->session, d->key, &attribute, 1);
+    if(d->f->C_GetAttributeValue(d->session, d->key, &attribute, 1) != CKR_OK ||
+        attribute.ulValueLen != sizeof(keyType)) {
+        d->logout();
+        return PKCS11_ERROR;
+    }
+    if(keyType != CKK_RSA && keyType != CKK_EC) {
+        d->logout();
+        return NOT_IMPLEMENTED;
+    }
 
     CK_RSA_PKCS_PSS_PARAMS pssParams {};
     CK_MECHANISM mech { CKM_ECDSA, nullptr, 0 };
@@ -647,11 +587,13 @@ libcdoc::PKCS11Backend::sign(std::vector<uint8_t>& dst, HashAlgorithm algorithm,
     	d->logout();
         return PKCS11_ERROR;
     }
-    dst.resize(int(size));
-    if(d->f->C_Sign(d->session, CK_BYTE_PTR(digest.data()), CK_ULONG(digest.size()), CK_BYTE_PTR(dst.data()), &size) != CKR_OK) {
+    dst.resize(size_t(size));
+    if(d->f->C_Sign(d->session, CK_BYTE_PTR(digest.data()), CK_ULONG(digest.size()), CK_BYTE_PTR(dst.data()), &size) != CKR_OK ||
+        size > dst.size()) {
     	d->logout();
         return PKCS11_ERROR;
     }
+    dst.resize(size);
     d->logout();
     return OK;
 }

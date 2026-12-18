@@ -30,6 +30,18 @@
 
 #include "pipe.h"
 
+#ifdef TEST_PKCS11_DRIVER
+#include <PKCS11Backend.h>
+#include <pkcs11.h>
+#include <openssl/err.h>
+#include <openssl/objects.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
+#endif
+
 // Test-only access to the writers' raw entry path (declared friend in
 // CDoc1Writer/CDoc2Writer): builds containers with arbitrary - hostile -
 // entry names for the reader policy tests. Not for production use.
@@ -3882,3 +3894,218 @@ BOOST_AUTO_TEST_CASE(NoSeparatorReturnsSynthetic)
 }
 
 BOOST_AUTO_TEST_SUITE_END()
+
+#ifdef TEST_PKCS11_DRIVER
+BOOST_AUTO_TEST_SUITE(PKCS11BackendSuite)
+
+static bool isDriverLoaded()
+{
+#ifdef _WIN32
+    return GetModuleHandleW(fs::path(TEST_PKCS11_DRIVER).filename().c_str());
+#else
+    void *h = dlopen(TEST_PKCS11_DRIVER, RTLD_LAZY | RTLD_NOLOAD);
+    if(h)
+        dlclose(h);
+    return h;
+#endif
+}
+
+BOOST_AUTO_TEST_CASE(DriverLoading)
+{
+#ifdef _WIN32
+    const fs::path driver(TEST_PKCS11_DRIVER);
+    const auto previous = fs::current_path();
+    fs::current_path(driver.parent_path());
+    {
+        libcdoc::PKCS11Backend backend(driver.filename().string());
+        BOOST_CHECK(!isDriverLoaded());
+    }
+    fs::current_path(previous);
+#endif
+    {
+        libcdoc::PKCS11Backend backend(TEST_PKCS11_DRIVER);
+        // The driver allows one C_Initialize, so this instance fails and must unload it again
+        libcdoc::PKCS11Backend second(TEST_PKCS11_DRIVER);
+        BOOST_CHECK(isDriverLoaded());
+    }
+    BOOST_CHECK(!isDriverLoaded());
+}
+
+BOOST_AUTO_TEST_CASE(Session)
+{
+    struct TestBackend final : libcdoc::PKCS11Backend {
+        using PKCS11Backend::PKCS11Backend;
+        std::vector<uint8_t> pin;
+        libcdoc::result_t connectToKey(int, bool) final {
+            return usePrivateKey(2, pin, {1}, {});
+        }
+    } backend(TEST_PKCS11_DRIVER);
+
+#ifdef _WIN32
+    HMODULE module = GetModuleHandleW(fs::path(TEST_PKCS11_DRIVER).filename().c_str());
+    BOOST_REQUIRE(module);
+    auto getFunctions = CK_C_GetFunctionList(GetProcAddress(module, "C_GetFunctionList"));
+#else
+    std::unique_ptr<void, decltype(&dlclose)> module(dlopen(TEST_PKCS11_DRIVER, RTLD_LAZY), dlclose);
+    BOOST_REQUIRE(module);
+    auto getFunctions = CK_C_GetFunctionList(dlsym(module.get(), "C_GetFunctionList"));
+#endif
+    BOOST_REQUIRE(getFunctions);
+    CK_FUNCTION_LIST *f = nullptr;
+    BOOST_REQUIRE_EQUAL(getFunctions(&f), CKR_OK);
+    BOOST_REQUIRE(f);
+    BOOST_REQUIRE_EQUAL(f->C_Initialize(nullptr), CKR_CRYPTOKI_ALREADY_INITIALIZED);
+
+    static CK_ULONG remaining, opened, closed, logouts, valueQuery, valueRead, keyTypeLen;
+    static std::vector<CK_BYTE> ecParams, ecPoint;
+    static CK_RV login, keyTypeResult;
+    static CK_KEY_TYPE keyType;
+    opened = closed = logouts = 0;
+    valueQuery = valueRead = 3;
+    keyTypeLen = sizeof(CK_KEY_TYPE);
+    login = keyTypeResult = CKR_OK;
+    keyType = CKK_RSA;
+    // The slot list shrinks between the calls and the first slot has no token
+    f->C_GetSlotList = [](CK_BBOOL, CK_SLOT_ID *slots, CK_ULONG *count) {
+        *count = slots ? 2 : 3;
+        if(slots) {
+            slots[0] = 1;
+            slots[1] = 2;
+        }
+        return CKR_OK;
+    };
+    f->C_OpenSession = [](CK_SLOT_ID slot, CK_FLAGS, void *, CK_NOTIFY, CK_SESSION_HANDLE *handle) {
+        ++opened;
+        *handle = slot;
+        return slot == 2 ? CKR_OK : CKR_TOKEN_NOT_PRESENT;
+    };
+    f->C_CloseSession = [](CK_SESSION_HANDLE) { ++closed; return CKR_OK; };
+    // A search without an ID finds more certificates than are read
+    f->C_FindObjectsInit = [](CK_SESSION_HANDLE, CK_ATTRIBUTE *attrs, CK_ULONG count) {
+        const auto cls = *static_cast<CK_OBJECT_CLASS*>(attrs[0].pValue);
+        remaining = cls == CKO_CERTIFICATE && count == 2 ? 1100 : 1;
+        return CKR_OK;
+    };
+    f->C_FindObjects = [](CK_SESSION_HANDLE, CK_OBJECT_HANDLE *objects, CK_ULONG capacity, CK_ULONG *count) {
+        *count = std::min({remaining, capacity, CK_ULONG(31)});
+        for(CK_ULONG i = 0; i < *count; ++i)
+            objects[i] = remaining--;
+        return CKR_OK;
+    };
+    f->C_FindObjectsFinal = [](CK_SESSION_HANDLE) { return CKR_OK; };
+    f->C_GetAttributeValue = [](CK_SESSION_HANDLE, CK_OBJECT_HANDLE, CK_ATTRIBUTE *attr, CK_ULONG) {
+        switch(attr->type) {
+        case CKA_KEY_TYPE:
+            if(attr->pValue && attr->ulValueLen >= sizeof(CK_KEY_TYPE))
+                *static_cast<CK_KEY_TYPE*>(attr->pValue) = keyType;
+            attr->ulValueLen = keyTypeLen;
+            return keyTypeResult;
+        case CKA_VALUE:
+            if(attr->pValue)
+                std::fill_n(static_cast<CK_BYTE*>(attr->pValue), std::min(attr->ulValueLen, valueRead), 1);
+            attr->ulValueLen = attr->pValue ? valueRead : valueQuery;
+            return CKR_OK;
+        case CKA_EC_PARAMS:
+        case CKA_EC_POINT: {
+            const auto &value = attr->type == CKA_EC_PARAMS ? ecParams : ecPoint;
+            if(attr->pValue)
+                std::copy_n(value.begin(), std::min<size_t>(attr->ulValueLen, value.size()), static_cast<CK_BYTE*>(attr->pValue));
+            attr->ulValueLen = CK_ULONG(value.size());
+            return CKR_OK;
+        }
+        default:
+            if(attr->pValue)
+                *static_cast<CK_BYTE*>(attr->pValue) = 1;
+            attr->ulValueLen = 1;
+            return CKR_OK;
+        }
+    };
+    f->C_Login = [](CK_SESSION_HANDLE, CK_USER_TYPE, CK_BYTE *, CK_ULONG) { return login; };
+    f->C_Logout = [](CK_SESSION_HANDLE) { ++logouts; return CKR_OK; };
+    f->C_SignInit = [](CK_SESSION_HANDLE, CK_MECHANISM *, CK_OBJECT_HANDLE) { return CKR_OK; };
+    f->C_Sign = [](CK_SESSION_HANDLE, CK_BYTE *, CK_ULONG, CK_BYTE *output, CK_ULONG *size) {
+        *size = output ? 1 : 2;
+        if(output)
+            *output = 42;
+        return CKR_OK;
+    };
+
+    // Searches every slot with a token, up to 1024 objects each
+    BOOST_CHECK_EQUAL(backend.findCertificates(std::string()).size(), 1024U);
+    BOOST_CHECK_EQUAL(opened, 2U);
+    BOOST_CHECK_EQUAL(closed, 1U);
+
+    // Attribute lengths that the driver cannot provide or that change between the calls
+    std::vector<uint8_t> value;
+    BOOST_CHECK_EQUAL(backend.getCertificate(value, 2, {}, {1}, {}), libcdoc::OK);
+    BOOST_CHECK_EQUAL(value.size(), 3U);
+    valueRead = 2;
+    BOOST_CHECK_EQUAL(backend.getCertificate(value, 2, {}, {1}, {}), libcdoc::OK);
+    BOOST_CHECK_EQUAL(value.size(), 2U);
+    valueRead = 4;
+    BOOST_CHECK_EQUAL(backend.getCertificate(value, 2, {}, {1}, {}), libcdoc::CRYPTO_ERROR);
+    valueQuery = CK_UNAVAILABLE_INFORMATION;
+    BOOST_CHECK_EQUAL(backend.getCertificate(value, 2, {}, {1}, {}), libcdoc::CRYPTO_ERROR);
+    keyTypeLen = 1;
+    BOOST_CHECK_EQUAL(backend.getPublicKey(value, 2, {}, {1}, {}), libcdoc::CRYPTO_ERROR);
+    keyTypeLen = sizeof(CK_KEY_TYPE);
+    BOOST_CHECK_EQUAL(backend.getPublicKey(value, 2, {}, {1}, {}), libcdoc::NOT_IMPLEMENTED);
+    BOOST_CHECK_EQUAL(logouts, 0U);
+
+    // The EC point with and without its OCTET STRING wrapping; unwrapped, 04 5F also parses as an OCTET STRING
+    const std::vector<uint8_t> rawPoint = libcdoc::fromHex(
+        "045f827cbc96b3579b98dac0dba0b93a77174849e6e0bd93da072ea497de0bb65913830fe2e83afd2e4e960aad0704b17b"
+        "8fb89471eebdb45ea3cdddc6e597bfa3b1397b6b5f6929dbabbaeb2169b064b009c545bf88039412a19a61ed3f18f82b");
+    const std::vector<uint8_t> spki = libcdoc::Crypto::toPublicKeyDerLong(
+        libcdoc::Crypto::fromECPublicKeyDer(rawPoint, NID_secp384r1).get());
+    BOOST_REQUIRE(!spki.empty());
+    ecParams = {0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x22}; // secp384r1
+    ecPoint = {0x04, 0x61};
+    ecPoint.insert(ecPoint.end(), rawPoint.begin(), rawPoint.end());
+    keyType = CKK_EC;
+    value.clear();
+    BOOST_CHECK_EQUAL(backend.getPublicKey(value, 2, {}, {1}, {}), libcdoc::OK);
+    BOOST_CHECK(value == spki);
+    ecPoint = rawPoint;
+    value.clear();
+    ERR_clear_error();
+    BOOST_CHECK_EQUAL(backend.getPublicKey(value, 2, {}, {1}, {}), libcdoc::OK);
+    BOOST_CHECK(value == spki);
+    BOOST_CHECK_EQUAL(ERR_peek_error(), 0UL);
+    ecParams = {0x05, 0x00};
+    BOOST_CHECK_EQUAL(backend.getPublicKey(value, 2, {}, {1}, {}), libcdoc::CRYPTO_ERROR);
+    keyType = CKK_RSA;
+
+    // Logs out only after its own login
+    const std::vector<uint8_t> digest(32);
+    std::vector<uint8_t> signature;
+    const auto sign = [&] {
+        return backend.sign(signature, libcdoc::CryptoBackend::HashAlgorithm::SHA_256, digest, 0);
+    };
+    backend.pin = {'1', '2', '3', '4'};
+    BOOST_CHECK_EQUAL(sign(), libcdoc::OK);
+    BOOST_CHECK(signature == std::vector<uint8_t>{42});
+    BOOST_CHECK_EQUAL(logouts, 1U);
+    login = CKR_USER_ALREADY_LOGGED_IN;
+    BOOST_CHECK_EQUAL(sign(), libcdoc::OK);
+    BOOST_CHECK_EQUAL(logouts, 1U);
+    login = CKR_PIN_INCORRECT;
+    BOOST_CHECK_EQUAL(sign(), libcdoc::PKCS11_ERROR);
+    BOOST_CHECK_EQUAL(logouts, 1U);
+    login = CKR_OK;
+    keyTypeResult = CKR_ATTRIBUTE_TYPE_INVALID;
+    BOOST_CHECK_EQUAL(sign(), libcdoc::PKCS11_ERROR);
+    BOOST_CHECK_EQUAL(logouts, 2U);
+    keyTypeResult = CKR_OK;
+    keyType = CKK_DSA;
+    BOOST_CHECK_EQUAL(sign(), libcdoc::NOT_IMPLEMENTED);
+    BOOST_CHECK_EQUAL(logouts, 3U);
+    keyType = CKK_EC;
+    backend.pin.clear();
+    BOOST_CHECK_EQUAL(sign(), libcdoc::OK);
+    BOOST_CHECK_EQUAL(logouts, 3U);
+    BOOST_CHECK_EQUAL(closed + 1, opened);
+}
+
+BOOST_AUTO_TEST_SUITE_END()
+#endif

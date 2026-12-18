@@ -20,6 +20,16 @@ target_link_libraries(unittests
     ZLIB::ZLIB
 )
 
+if(NOT IOS AND NOT ANDROID)
+    add_library(TestPKCS11 MODULE TestPKCS11.cpp)
+    # A driver in the test's own directory would be found by the Windows default DLL search
+    set_target_properties(TestPKCS11 PROPERTIES CXX_VISIBILITY_PRESET default
+        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/pkcs11")
+    add_dependencies(unittests TestPKCS11)
+    target_compile_definitions(unittests PRIVATE TEST_PKCS11_DRIVER="$<TARGET_FILE:TestPKCS11>")
+    target_link_libraries(unittests ${CMAKE_DL_LIBS})
+endif()
+
 add_test(NAME unittests
     COMMAND ${CMAKE_CURRENT_BINARY_DIR}/unittests --build_info=YES --report_level=no
     WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}/test

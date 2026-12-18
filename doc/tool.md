@@ -22,14 +22,16 @@ To re-encrypt a file for a different recipient(s) or with a different encryption
 ### Options
 
 - `--v1` - generates CDOC ver. 1 format container instead of CDOC ver. 2 container. The option can be used only when encrypting with public-key certificate 
-(see [Recipients](#Recipients)). In all other cases, CDOC ver. 2 format container is created. Tool gives an error if the option is used with any other encryption method.
+(see [Recipients](#recipients)). In all other cases, CDOC ver. 2 format container is created. Tool gives an error if the option is used with any other encryption method.
 
 - `--genlabel` - causes machine-readable label generation for the lock instead of using label provided with `--rcpt` option. The machine-readable label follows the 
 format described in [5.1.2.1 KeyLabel recommendations](https://open-eid.github.io/CDOC2/1.1/02_protocol_and_cryptography_spec/ch03_container_format/#keylabel-recommendations) 
 chapter of *CDOC2 container format* specification, and differs depending on selected encryption method.
 
-- `--library` - path to the PKCS11 library that handles smart-card related operations. The option is needed only in MacOS and Linux when `p11sk` or `p11pk` encryption 
-method is used (see [Recipients](#Recipients)). In Windows the tool uses API provided by Windows. In all other cases the option is ignored.
+- `--library` - path to the PKCS11 library that handles smart-card related operations. The option is required when `p11sk` or `p11pk` encryption
+method is used (see [Recipients](#recipients)).
+On Windows, a library name without a path is searched for only in the tool directory and System32, not in the working directory or `PATH`.
+For other locations, give the full path; the library's own directory is then also searched for its dependencies.
 
 - `--server ID URL(s)` - specifies a key or share server. The recipient key will be stored in server instead of container. For key server the URL is either fetch 
 or send URL. For share server it is comma-separated list of share server URLs.
@@ -45,6 +47,7 @@ are rejected with an error. See [Filename handling](filenames.md) for the name r
 
 - `FILE` - one or more files to be encrypted. At least one file must be provided.
 
+<a id="recipients"></a>
 ### Recipients
 
 One or more recipients must be specified, each with its own encryption method.
