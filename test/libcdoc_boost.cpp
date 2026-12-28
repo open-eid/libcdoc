@@ -6,6 +6,8 @@
 #include <boost/test/unit_test.hpp>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
+#include <optional>
 #include <CDocCipher.h>
 #include <CDoc1Writer.h>
 #include <CDoc2Writer.h>
@@ -21,12 +23,11 @@
 #include <ZStream.h>
 #include <XmlReader.h>
 #include <XmlWriter.h>
+#include <Xml.h>
 #include <cdoc/Crypto.h>
 
 #include <openssl/evp.h>
 #include <openssl/rsa.h>
-
-#include <libxml/parser.h>
 
 #include "pipe.h"
 
@@ -3383,6 +3384,24 @@ BOOST_AUTO_TEST_CASE(DDocRejectsOversizedDeclarationBeforeReadingContent)
     }
 }
 
+BOOST_AUTO_TEST_CASE(DDocPassesDeclaredSize)
+{
+    struct SizeConsumer final : public libcdoc::MultiDataConsumer {
+        std::vector<int64_t> sizes;
+        std::string data;
+        libcdoc::result_t open(const std::string &, int64_t size) final { sizes.push_back(size); return libcdoc::OK; }
+        libcdoc::result_t write(const uint8_t *src, size_t size) noexcept final { data.append((const char*)src, size); return libcdoc::result_t(size); }
+        libcdoc::result_t close() noexcept final { return libcdoc::OK; }
+        bool isError() noexcept final { return false; }
+    } dst;
+    XMLSource input("<SignedDoc><DataFile Filename='a' Size='5'>aGVsbG8=</DataFile>"
+        "<DataFile Filename='b' Size='x'>aGk=</DataFile><DataFile Filename='c'/>"
+        "<DataFile Filename='d' Size='-1'>aGk=</DataFile><DataFile Filename='e' Size='0'/></SignedDoc>");
+    BOOST_TEST(libcdoc::DDOCReader(input.source).parse(&dst) == libcdoc::OK);
+    BOOST_TEST(dst.sizes == std::vector<int64_t>({5, -1, -1, -1, 0}), boost::test_tools::per_element());
+    BOOST_TEST(dst.data == "hellohihi");
+}
+
 // The declared size must match the content, so consumers can rely on it
 BOOST_AUTO_TEST_CASE(DDocRejectsWrongDeclaredSize)
 {
@@ -3404,14 +3423,334 @@ BOOST_AUTO_TEST_CASE(DDocRejectsWrongDeclaredSize)
     }
 }
 
-BOOST_AUTO_TEST_CASE(DoesNotChangeGlobalExternalEntityLoader)
-{
-    auto loader = xmlGetExternalEntityLoader();
-    XMLSource input("<root/>");
-    libcdoc::XMLReader reader(input.source);
+BOOST_AUTO_TEST_SUITE_END()
 
+// Returns at most `chunk` bytes per read, so tokens are split at every possible position
+struct ChunkedSource final : public libcdoc::DataSource {
+    ChunkedSource(std::string_view xml, size_t chunk)
+        : data(xml.cbegin(), xml.cend()), chunk(chunk) {}
+    libcdoc::result_t read(uint8_t *dst, size_t size) noexcept final {
+        size = std::min({size, chunk, data.size() - pos});
+        std::copy_n(data.cbegin() + pos, size, dst);
+        pos += size;
+        return libcdoc::result_t(size);
+    }
+    bool isError() noexcept final { return false; }
+    bool isEof() noexcept final { return pos == data.size(); }
+    std::vector<uint8_t> data;
+    size_t chunk, pos = 0;
+};
+
+// Reads every element, and its text unless skipText, as CDoc1Reader skips most of it; false if the document is rejected
+static bool parsesFully(std::string_view xml, size_t chunk = 4096, bool skipText = false)
+{
+    ChunkedSource src(xml, chunk);
+    libcdoc::XMLReader reader(src);
+    while (reader.read()) {
+        if (!skipText && !reader.isEndElement())
+            reader.readText();
+    }
+    return !reader.hasError();
+}
+
+static std::string toBase64Lines(const std::vector<uint8_t> &data, size_t line)
+{
+    std::string b64(4 * ((data.size() + 2) / 3) + 1, 0);
+    b64.resize(EVP_EncodeBlock((uint8_t*)b64.data(), data.data(), int(data.size())));
+    std::string result;
+    for (size_t i = 0; i < b64.size(); i += line)
+        result.append(b64, i, line).append("\r\n");
+    return result;
+}
+
+static const std::array READ_CHUNKS {size_t(1), size_t(2), size_t(3), size_t(5), size_t(4096)};
+
+// Decodes the pieces one after another, as XMLReader receives them; nullopt if rejected
+static std::optional<std::string> decodeBase64Pieces(std::initializer_list<std::string_view> pieces)
+{
+    libcdoc::Base64Decoder decoder;
+    std::string out;
+    for (std::string_view piece : pieces) {
+        size_t len = out.size();
+        out.resize(len + (piece.size() / 4 + 1) * 3);
+        if (!decoder.update(piece, reinterpret_cast<uint8_t*>(out.data()), len))
+            return std::nullopt;
+        out.resize(len);
+    }
+    if (!decoder.finish())
+        return std::nullopt;
+    return out;
+}
+
+BOOST_AUTO_TEST_SUITE(XmlHelpers)
+
+BOOST_AUTO_TEST_CASE(ValidatesXmlText)
+{
+    BOOST_TEST(libcdoc::isValidXmlText("a\tb\nc\rd \xC3\xB5 \xF0\x9F\x98\x80"));
+    BOOST_TEST(!libcdoc::isValidXmlText("a\x01" "b"));
+    BOOST_TEST(!libcdoc::isValidXmlText("\xED\xA0\x80"));
+}
+
+BOOST_AUTO_TEST_CASE(EncodesBase64Groups)
+{
+    constexpr uint8_t in[] {'M', 'a', 'n'};
+    char out[12] {};
+    libcdoc::encodeBase64Group(in, 3, out);
+    libcdoc::encodeBase64Group(in, 2, out + 4);
+    libcdoc::encodeBase64Group(in, 1, out + 8);
+    BOOST_TEST(std::string_view(out, 12) == "TWFuTWE=TQ==");
+}
+
+BOOST_AUTO_TEST_CASE(DecodesBase64AcrossPieces)
+{
+    BOOST_TEST(decodeBase64Pieces({"TW", "Fu", "TWE="}).value_or("<rejected>") == "ManMa");
+    BOOST_TEST(decodeBase64Pieces({"TQ", "=", "="}).value_or("<rejected>") == "M");
+    BOOST_TEST(decodeBase64Pieces({"aG", "Vs\r\n", "bG", "8", "=", "\r\n"}).value_or("<rejected>") == "hello");
+    BOOST_TEST(decodeBase64Pieces({}).value_or("<rejected>") == "");
+}
+
+BOOST_AUTO_TEST_CASE(RejectsInvalidBase64Text)
+{
+    // '-' is OpenSSL's PEM end marker, which EVP_DecodeUpdate would accept as the end of data
+    for (std::string_view b64 : {"aGVs-bG8=", "aGk==", "aGk=aGk=", "aGk", "a===", "aG=k", "aGVs!bG8="}) {
+        BOOST_TEST_CONTEXT(b64) {
+            BOOST_TEST(!decodeBase64Pieces({b64}));
+        }
+    }
+}
+
+// Every byte value survives encoding and decoding, with each padding length
+BOOST_AUTO_TEST_CASE(Base64RoundTripsEveryByte)
+{
+    std::array<uint8_t, 256> in {};
+    for (size_t i = 0; i < in.size(); ++i)
+        in[i] = uint8_t(i);
+    for (size_t size : {in.size() - 2, in.size() - 1, in.size()}) {
+        BOOST_TEST_CONTEXT("size " << size) {
+            std::string b64(4 * ((size + 2) / 3), 0);
+            for (size_t i = 0, n = 0; i < size; i += 3, n += 4)
+                libcdoc::encodeBase64Group(in.data() + i, std::min<size_t>(3, size - i), b64.data() + n);
+            auto out = decodeBase64Pieces({b64});
+            BOOST_REQUIRE(out);
+            BOOST_TEST(std::vector<uint8_t>(out->cbegin(), out->cend()) == std::vector<uint8_t>(in.cbegin(), in.cbegin() + size),
+                boost::test_tools::per_element());
+        }
+    }
+}
+
+BOOST_AUTO_TEST_SUITE_END()
+
+BOOST_AUTO_TEST_SUITE(XMLReaderParsing)
+
+// The layout cdoc4j writes with Woodstox: prefixes, indentation, escaped values and CRLF Base64 lines
+BOOST_AUTO_TEST_CASE(ReadsCdoc4jLayoutAcrossReadBoundaries)
+{
+    constexpr std::string_view xml =
+        "\xEF\xBB\xBF<?xml version='1.0' encoding='UTF-8'?>\n"
+        "<denc:EncryptedData xmlns:denc=\"http://www.w3.org/2001/04/xmlenc#\" MimeType=\"a&amp;b\">\n"
+        "  <!-- comment -->\n"
+        "  <ds:KeyName xmlns:ds='http://www.w3.org/2000/09/xmldsig#' Recipient=\"x&quot;\ty\"/>\n"
+        "  <denc:EncryptionProperty Name=\"Filename\">a &lt;&amp;&gt; b&#xD;&#245;\r\n.txt</denc:EncryptionProperty>\n"
+        "  <denc:CipherValue>aGVs\r\nbG8=\r\n</denc:CipherValue>\n"
+        "</denc:EncryptedData>\n";
+    for (size_t chunk : READ_CHUNKS) {
+        BOOST_TEST_CONTEXT("chunk " << chunk) {
+            ChunkedSource src(xml, chunk);
+            libcdoc::XMLReader reader(src);
+            BOOST_REQUIRE(reader.read());
+            BOOST_TEST(reader.isElement("EncryptedData"));
+            BOOST_TEST(reader.attribute("MimeType") == "a&b");
+            BOOST_REQUIRE(reader.read());
+            BOOST_TEST(reader.isElement("KeyName"));
+            BOOST_TEST(reader.attribute("Recipient") == "x\" y");
+            BOOST_REQUIRE(reader.read());
+            BOOST_TEST(reader.isElement("KeyName"));
+            BOOST_TEST(reader.isEndElement());
+            BOOST_REQUIRE(reader.read());
+            BOOST_TEST(reader.isElement("EncryptionProperty"));
+            BOOST_TEST(reader.readText() == "a <&> b\r\xC3\xB5\n.txt");
+            BOOST_REQUIRE(reader.read());
+            BOOST_TEST(reader.isEndElement());
+            BOOST_REQUIRE(reader.read());
+            BOOST_TEST(reader.isElement("CipherValue"));
+            auto data = reader.readBase64();
+            BOOST_TEST(std::string(data.cbegin(), data.cend()) == "hello");
+            BOOST_REQUIRE(reader.read());
+            BOOST_TEST(reader.isElement("CipherValue"));
+            BOOST_TEST(reader.isEndElement());
+            BOOST_REQUIRE(reader.read());
+            BOOST_TEST(reader.isElement("EncryptedData"));
+            BOOST_TEST(reader.isEndElement());
+            BOOST_TEST(!reader.read());
+            BOOST_TEST(!reader.hasError());
+        }
+    }
+}
+
+BOOST_AUTO_TEST_CASE(RejectsMalformedDocuments)
+{
+    constexpr std::array malformed {
+        "", "<a>", "<a></b>", "<a/><b/>", "x<a/>", "<a/>x", "<a x='1' x='2'/>", "<a x='1'y='2'/>",
+        "<a x=1/>", "<a x='<'/>", "<a><![CDATA[x]]></a>", "<a>&foo;</a>", "<a>&#0;</a>", "<a>&#xD800;</a>",
+        "<a>&#x110000;</a>", "<a>&amp</a>", "<a x='\xED\xA0\x80'/>", "<a x='\x01'/>",
+        "<?xml version='1.0' encoding='ISO-8859-1'?><a/>", "<!-- unterminated <a/>", "<a><!-- x </a>",
+        // Invalid characters must be rejected even in text the caller skips
+        "<a>\x01</a>", "<a>\xC0\xAF</a>", "<a>x\xC3</a>", "<a>\xEF\xBF\xBE</a>", "<a><b/>\x01<b/></a>",
+        "<a><!-- \xC0\xAF --></a>", "<a><?pi \x01?></a>",
+        // Names, comments, declarations and ']]>' as XML 1.0 defines them
+        "<1tag/>", "<-a/>", "<a 1b='1'/>", "<a$/>", "<a><b></b$></a>", "<a><!--bad--comment--></a>",
+        "<a><!-- x ---></a>", "<?xml version='1.0'?><?xml version='1.0'?><a/>", " <?xml version='1.0'?><a/>",
+        "<a><?xml version='1.0'?></a>", "<?XML version='1.0'?><a/>", "<?xml encoding='UTF-8'?><a/>",
+        "<?xml?><a/>", "<a>]]></a>", "<a>x]]>y</a>", "<?xml version?><a/>", "<?xml version=?><a/>",
+        "<?xml version=1.0?><a/>", "<?xml version='1.0\"?><a/>", "<?xml version='2.0'?><a/>", "<?xml version='1.'?><a/>",
+        "<?xml version='1.0'encoding='UTF-8'?><a/>", "<?xml version='1.0' encoding='UTF-8'standalone='no'?><a/>",
+        "<?xml version='1.0' standalone='maybe'?><a/>", "<?xml version='1.0' standalone='yes' encoding='UTF-8'?><a/>",
+        "<?xml version='1.0' encoding='UTF-8' encoding='UTF-8'?><a/>", "<?xml version='1.0' foo='bar'?><a/>",
+    };
+    for (const char *xml : malformed) {
+        BOOST_TEST_CONTEXT(xml) {
+            for (size_t chunk : READ_CHUNKS) {
+                BOOST_TEST(!parsesFully(xml, chunk));
+                BOOST_TEST(!parsesFully(xml, chunk, true));
+            }
+        }
+    }
+    constexpr std::array wellFormed {
+        "<a><b/><?pi x?><?pi?><!-- c --><!----></a>", "<_a-b.c:d e.f-1='2'/>", "<\xC3\xB5 \xC3\xB6='\xC3\xA4'>\xF0\x9F\x98\x80</\xC3\xB5>",
+        "<a>]]</a>", "<a>]></a>", "<a x=']]>'/>", "<?xml version='1.0'?><a/>",
+        "<?xml\tversion = \"1.0\"\n\tencoding='utf-8'\r\n standalone='yes' ?><a/>", "<?xml version='1.10' standalone=\"no\"?><a/>",
+    };
+    for (const char *xml : wellFormed) {
+        BOOST_TEST_CONTEXT(xml) {
+            for (size_t chunk : READ_CHUNKS) {
+                BOOST_TEST(parsesFully(xml, chunk));
+                BOOST_TEST(parsesFully(xml, chunk, true));
+            }
+        }
+    }
+}
+
+// Plain ASCII is scanned 8 bytes at a time, so special bytes must be found at every offset
+BOOST_AUTO_TEST_CASE(FindsSpecialBytesAtEveryOffset)
+{
+    for (size_t offset = 0; offset < 40; ++offset) {
+        BOOST_TEST_CONTEXT("offset " << offset) {
+            std::string prefix(offset, 'a'), suffix(24, 'b');
+            for (const char *bad : {"\x01", "\xC0\xAF", "\xEF\xBF\xBE", "]]>"}) {
+                BOOST_TEST(!parsesFully("<a>" + prefix + bad + suffix + "</a>", 4096, true));
+            }
+            std::string xml = "<a>" + prefix + "\t\n&amp;]\r\n\xC3\xB5" + suffix + "</a>";
+            XMLSource input(xml);
+            libcdoc::XMLReader reader(input.source);
+            BOOST_REQUIRE(reader.read());
+            BOOST_TEST(reader.readText() == prefix + "\t\n&]\n\xC3\xB5" + suffix);
+            BOOST_TEST(!reader.hasError());
+        }
+    }
+}
+
+BOOST_AUTO_TEST_CASE(LimitsNestingDepth)
+{
+    auto nested = [](size_t depth) {
+        std::string xml;
+        for (size_t i = 0; i < depth; ++i) xml += "<a>";
+        for (size_t i = 0; i < depth; ++i) xml += "</a>";
+        return xml;
+    };
+    BOOST_TEST(parsesFully(nested(64)));
+    BOOST_TEST(!parsesFully(nested(65)));
+}
+
+// The parser must not hold Base64 content in memory: CDoc1 payloads can be larger than RAM
+BOOST_AUTO_TEST_CASE(StreamsLargeBase64)
+{
+    std::vector<uint8_t> data(5 * 1024 * 1024 + 1);
+    for (size_t i = 0; i < data.size(); ++i)
+        data[i] = uint8_t(i * 7 + i / 251);
+    std::string xml = "<SignedDoc><DataFile>" + toBase64Lines(data, 76) + "</DataFile></SignedDoc>";
+
+    ChunkedSource src(xml, 4093);
+    libcdoc::XMLReader reader(src);
     BOOST_REQUIRE(reader.read());
-    BOOST_TEST(xmlGetExternalEntityLoader() == loader);
+    BOOST_REQUIRE(reader.read());
+    libcdoc::XMLReader::Base64Source b64(reader);
+    std::vector<uint8_t> decoded;
+    libcdoc::VectorConsumer dst(decoded);
+    BOOST_TEST(dst.writeAll(b64) == data.size());
+    BOOST_TEST(!b64.isError());
+    BOOST_TEST(decoded == data, boost::test_tools::per_element());
+    BOOST_REQUIRE(reader.read());
+    BOOST_TEST(reader.isElement("DataFile"));
+    BOOST_TEST(reader.isEndElement());
+
+    // readBase64() buffers, so it is limited to small values such as certificates
+    ChunkedSource src2(xml, 4096);
+    libcdoc::XMLReader reader2(src2);
+    BOOST_REQUIRE(reader2.read());
+    BOOST_REQUIRE(reader2.read());
+    BOOST_TEST(reader2.readBase64().empty());
+    BOOST_TEST(reader2.hasError());
+}
+
+// Reads of any size, from the IV and the GCM tag to whole blocks, must return the same bytes
+BOOST_AUTO_TEST_CASE(Base64SourceMixesReadSizes)
+{
+    std::vector<uint8_t> data(100 * 1024 + 2);
+    for (size_t i = 0; i < data.size(); ++i)
+        data[i] = uint8_t(i * 31 + i / 7);
+    std::string xml = "<a>" + toBase64Lines(data, 76) + "</a>";
+    for (size_t chunk : READ_CHUNKS) {
+        BOOST_TEST_CONTEXT("chunk " << chunk) {
+            ChunkedSource src(xml, chunk);
+            libcdoc::XMLReader reader(src);
+            BOOST_REQUIRE(reader.read());
+            libcdoc::XMLReader::Base64Source b64(reader);
+            std::vector<uint8_t> decoded;
+            constexpr std::array sizes {size_t(12), size_t(16), size_t(1), size_t(4000), size_t(7), size_t(1024), size_t(65536), size_t(3)};
+            std::vector<uint8_t> buf(65536);
+            for (size_t i = 0; !b64.isEof(); ++i) {
+                auto rv = b64.read(buf.data(), sizes[i % sizes.size()]);
+                BOOST_REQUIRE(rv >= 0);
+                decoded.insert(decoded.end(), buf.cbegin(), buf.cbegin() + rv);
+            }
+            BOOST_TEST(decoded == data, boost::test_tools::per_element());
+        }
+    }
+}
+
+BOOST_AUTO_TEST_CASE(RejectsInvalidBase64)
+{
+    // '-' is OpenSSL's PEM end marker, which EVP_DecodeUpdate would accept as the end of data
+    for (const char *xml : {"<a>aGVs!bG8=</a>", "<a>aGVs-bG8=</a>", "<a>aGk=aGk=</a>", "<a>aGk</a>", "<a>aG&#x3D;k</a>"}) {
+        BOOST_TEST_CONTEXT(xml) {
+            XMLSource input(xml);
+            libcdoc::XMLReader reader(input.source);
+            BOOST_REQUIRE(reader.read());
+            libcdoc::XMLReader::Base64Source b64(reader);
+            std::vector<uint8_t> decoded;
+            libcdoc::VectorConsumer dst(decoded);
+            BOOST_TEST(dst.writeAll(b64) < 0);
+            BOOST_TEST(b64.isError());
+        }
+    }
+}
+
+BOOST_AUTO_TEST_CASE(EmptyElementHasEndEvent)
+{
+    XMLSource input("<a><b x='1'/></a>");
+    libcdoc::XMLReader reader(input.source);
+    BOOST_REQUIRE(reader.read());
+    BOOST_REQUIRE(reader.read());
+    BOOST_TEST(reader.isElement("b"));
+    BOOST_TEST(!reader.isEndElement());
+    BOOST_TEST(reader.readText().empty());
+    BOOST_REQUIRE(reader.read());
+    BOOST_TEST(reader.isElement("b"));
+    BOOST_TEST(reader.isEndElement());
+    BOOST_REQUIRE(reader.read());
+    BOOST_TEST(reader.isElement("a"));
+    BOOST_TEST(!reader.read());
+    BOOST_TEST(!reader.hasError());
 }
 
 BOOST_AUTO_TEST_SUITE_END()
@@ -3496,17 +3835,11 @@ BOOST_AUTO_TEST_CASE(EscapedOutputParsesBack)
     const std::string value = "J\xC3\xBCri & Mari &#x1B; \xC2\x9C ]]> a<b>\"c'\td\ne\rf\r\ng \xF0\x9F\x98\x80";
     XMLOutput out;
     BOOST_REQUIRE_EQUAL(out.w.writeTextElement({}, "t", {{"v", value}}, value), libcdoc::OK);
-    xmlDocPtr doc = xmlReadMemory(reinterpret_cast<const char *>(out.data.data()), int(out.data.size()),
-        nullptr, nullptr, XML_PARSE_NONET);
-    BOOST_REQUIRE(doc);
-    xmlNodePtr root = xmlDocGetRootElement(doc);
-    xmlChar *attr = xmlGetProp(root, BAD_CAST "v");
-    xmlChar *text = xmlNodeGetContent(root);
-    BOOST_CHECK(attr && reinterpret_cast<const char *>(attr) == value);
-    BOOST_CHECK(text && reinterpret_cast<const char *>(text) == value);
-    xmlFree(attr);
-    xmlFree(text);
-    xmlFreeDoc(doc);
+    libcdoc::VectorSource src(out.data);
+    libcdoc::XMLReader reader(src);
+    BOOST_REQUIRE(reader.read());
+    BOOST_CHECK(reader.attribute("v") == value);
+    BOOST_CHECK(reader.readText() == value);
 }
 
 BOOST_AUTO_TEST_CASE(RejectsInvalidXmlText)

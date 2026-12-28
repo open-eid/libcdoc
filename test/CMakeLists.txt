@@ -14,7 +14,6 @@ add_executable(unittests
 
 target_link_libraries(unittests
     OpenSSL::SSL
-    LibXml2::LibXml2
     cdoc
     Boost::unit_test_framework
     ZLIB::ZLIB

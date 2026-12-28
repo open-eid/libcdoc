@@ -22,9 +22,9 @@ For more information refer [doc/intro.md](doc/intro.md) document.
 1. Install dependencies
 
         # Ubuntu
-        sudo apt install cmake ninja-build libxml2-dev zlib1g-dev libssl-dev libflatbuffers-dev
+        sudo apt install cmake ninja-build zlib1g-dev libssl-dev libflatbuffers-dev
         # Fedora
-        sudo dnf install cmake ninja-build gcc-c++ libxml2-devel openssl-devel zlib-devel flatbuffers-devel flatbuffers-compiler
+        sudo dnf install cmake ninja-build gcc-c++ openssl-devel zlib-devel flatbuffers-devel flatbuffers-compiler
 
 	* doxygen - Optional, for API documentation
 	* libboost-test-dev - Optional, for unit tests
@@ -76,8 +76,7 @@ For more information refer [doc/intro.md](doc/intro.md) document.
 	  the newer `openjdk`
 	* opensc - Optional, for smart-card operations
 
-    vcpkg builds OpenSSL, FlatBuffers and Boost.Test; libxml2 and zlib come from the
-    macOS SDK.
+    vcpkg builds OpenSSL, FlatBuffers and Boost.Test; zlib comes from the macOS SDK.
 
 4. Configure the universal (arm64 and x86_64) build
 

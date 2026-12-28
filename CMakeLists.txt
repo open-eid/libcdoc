@@ -52,7 +52,6 @@ option(SKIP_JAVA_TESTS "Skip Java tests (useful when cross-compiling)" ${CROSSCO
 
 find_package(OpenSSL 3.0.0 REQUIRED)
 find_package(ZLIB REQUIRED)
-find_package(LibXml2 REQUIRED)
 find_package(FlatBuffers CONFIG REQUIRED NAMES FlatBuffers Flatbuffers flatbuffers)
 find_package(SWIG)
 if(SWIG_FOUND)
