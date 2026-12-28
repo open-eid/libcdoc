@@ -61,6 +61,20 @@ static std::string toHex(const F &data)
     return os.str();
 }
 
+// Largest file a container entry may declare; larger sizes are rejected as malformed
+constexpr int64_t MAX_FILE_SIZE = 8LL * 1024 * 1024 * 1024;
+
+// Unlike std::stoi, it never throws and rejects leading whitespace, a '+' sign and trailing characters
+template<typename T>
+[[nodiscard]] constexpr bool parseInteger(std::string_view text, T &value, int base = 10) noexcept
+{
+    if (text.empty())
+        return false;
+    const auto *end = text.data() + text.size();
+    const auto [ptr, ec] = std::from_chars(text.data(), end, value, base);
+    return ec == std::errc{} && ptr == end;
+}
+
 static constexpr bool fromHex(auto pos, auto end, auto& val)
 {
     if(std::distance(pos, end) < 2)

@@ -5,15 +5,12 @@
 #include "Utils.h"
 
 #include <array>
-#include <charconv>
 #include <cstring>
 #include <ranges>
 
 using namespace libcdoc;
 
 constexpr unsigned int BLOCKSIZE = 512;
-
-constexpr int64_t CDOC2_MAX_FILE_SIZE = 8LL * 1024 * 1024 * 1024;
 
 // Cap on the declared size of an "auxiliary" tar header - i.e. extended
 // PAX header ('x') or global PAX header ('g'). The PAX standard places no
@@ -24,17 +21,6 @@ constexpr int64_t CDOC2_MAX_FILE_SIZE = 8LL * 1024 * 1024 * 1024;
 // in skip() (next()). 64 KiB is well above anything legitimate while
 // keeping per-entry memory and stream-skip work bounded.
 constexpr int64_t MAX_AUX_HEADER_SIZE = 64 * 1024;
-
-template<class T = int>
-[[nodiscard]] static constexpr bool svtoi(std::string_view data, T& result) noexcept
-{
-    if (data.empty())
-        return false;
-    const auto *p = data.data();
-    const auto *end = p + data.size();
-    auto [ptr, ec] = std::from_chars(p, end, result);
-    return ec == std::errc{} && ptr == end;
-}
 
 template<std::size_t SIZE>
 static constexpr int64_t fromOctal(const std::array<char,SIZE> &data) noexcept
@@ -119,7 +105,7 @@ struct libcdoc::Header {
 
     constexpr int64_t getSize() const noexcept {
 		int64_t s = fromOctal(size);
-		if (s < 0 || s > CDOC2_MAX_FILE_SIZE)
+		if (s < 0 || s > MAX_FILE_SIZE)
 			return -1;
 		return s;
 	}
@@ -319,7 +305,7 @@ libcdoc::TarSource::readPaxHeader(const Header& hdr, std::string& name, int64_t&
 	int64_t h_size = hdr.getSize();
 	// Validate the declared size BEFORE allocating the buffer. getSize()
 	// already returns -1 for malformed octal or sizes above
-	// CDOC2_MAX_FILE_SIZE, but that 8 GiB ceiling is meant for payload
+	// MAX_FILE_SIZE, but that 8 GiB ceiling is meant for payload
 	// files; PAX headers themselves must be much smaller. See the
 	// MAX_AUX_HEADER_SIZE comment near the top of this file.
 	if (h_size < 0 || h_size > MAX_AUX_HEADER_SIZE) {
@@ -347,7 +333,7 @@ libcdoc::TarSource::readPaxHeader(const Header& hdr, std::string& name, int64_t&
         auto headerValue = range_to_sv(std::next(eq), line.end());
 
         int parsedLen;
-        if (!svtoi(lenStr, parsedLen) || std::ranges::distance(line) + 1 != parsedLen) {
+        if (!parseInteger(lenStr, parsedLen) || std::ranges::distance(line) + 1 != parsedLen) {
             _error = DATA_FORMAT_ERROR;
             return _error;
         }
@@ -356,7 +342,7 @@ libcdoc::TarSource::readPaxHeader(const Header& hdr, std::string& name, int64_t&
             name = headerValue;
         if (keyWord == "size") {
             int64_t parsedSize;
-            if (!svtoi(headerValue, parsedSize) || parsedSize < 0 || parsedSize > CDOC2_MAX_FILE_SIZE) {
+            if (!parseInteger(headerValue, parsedSize) || parsedSize < 0 || parsedSize > MAX_FILE_SIZE) {
                 _error = DATA_FORMAT_ERROR;
                 return _error;
             }

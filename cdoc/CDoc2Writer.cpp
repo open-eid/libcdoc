@@ -16,6 +16,8 @@
 
 #include <openssl/x509.h>
 
+#include <utility>
+
 #define FAIL(m,r) return fail(m, r)
 
 using namespace libcdoc;
@@ -498,7 +500,7 @@ CDoc2Writer::addFile(const std::string& name, size_t size)
     // first (Filename-handling-proposal.md §4).
     if (!libcdoc::isConformantName(name) || libcdoc::hasSuspiciousTraits(name))
         FAIL("Invalid file name", libcdoc::DATA_FORMAT_ERROR);
-    if (constexpr size_t MAX_SIZE = 8ULL * 1024 * 1024 * 1024; size > MAX_SIZE)
+    if (std::cmp_greater(size, MAX_FILE_SIZE))
         FAIL("Invalid file size", libcdoc::WRONG_ARGUMENTS);
     // The CDoc2 standard requires entry names to be unique. Reject
     // duplicates (case-insensitively: "A.txt" and "a.txt" collide on
