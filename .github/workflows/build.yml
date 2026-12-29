@@ -9,7 +9,7 @@ env:
   BUILD_NUMBER: ${{ github.run_number }}
   CMAKE_BUILD_PARALLEL_LEVEL: 4
   # Required dependencies (does not include packaging and optional dependencies)
-  UBUNTU_DEPS: cmake libxml2-dev zlib1g-dev libssl-dev libflatbuffers-dev
+  UBUNTU_DEPS: cmake zlib1g-dev libssl-dev libflatbuffers-dev
   # Update with the versions and checksums in the windows-tools job
   WINDOWS_TOOLS: windows-tools-doxygen-1.18.0-swig-4.5.1
 jobs:

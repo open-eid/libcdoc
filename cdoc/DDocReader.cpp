@@ -6,7 +6,7 @@
 #include "Io.h"
 #include "Utils.h"
 
-#include <utility>
+#include <array>
 
 using namespace libcdoc;
 
@@ -27,13 +27,21 @@ DDOCReader::parse(MultiDataConsumer *dst)
             if (!parseInteger(declared, size) || size > MAX_FILE_SIZE)
                 return libcdoc::DATA_FORMAT_ERROR;
         }
-        std::vector<uint8_t> content = readBase64();
-        if (size >= 0 && std::cmp_not_equal(content.size(), size))
+        // Consumers may rely on the size passed to open(), so a declared size is enforced
+        if (auto rv = dst->open(name, size); rv != libcdoc::OK)
+            return rv;
+        Base64Source content(*this);
+        std::array<uint8_t, 64 * 1024> buf;
+        int64_t total = 0;
+        for (result_t rv; (rv = content.read(buf.data(), buf.size())) != 0;) {
+            if (rv < 0 || (size >= 0 && rv > size - total))
+                return libcdoc::DATA_FORMAT_ERROR;
+            total += rv;
+            if (auto wv = dst->write(buf.data(), size_t(rv)); wv < 0)
+                return wv;
+        }
+        if (size >= 0 && total != size)
             return libcdoc::DATA_FORMAT_ERROR;
-        if (auto rv = dst->open(name, content.size()); rv != libcdoc::OK)
-            return rv;
-        if (auto rv = dst->write(content.data(), content.size()); rv < 0)
-            return rv;
         if (auto rv = dst->close(); rv != libcdoc::OK)
             return rv;
     }

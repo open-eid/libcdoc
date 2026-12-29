@@ -515,9 +515,9 @@ result_t CDoc1Reader::decryptData(const std::vector<uint8_t>& fmk,
     }
     setLastError({});
 
-    std::vector<unsigned char> b64;
     XMLReader reader(*d->dsrc);
     int skipKeyInfo = 0;
+    bool found = false;
     while (reader.read()) {
         // EncryptedData/KeyInfo
         if(reader.isElement("KeyInfo") && reader.isEndElement())
@@ -527,14 +527,14 @@ result_t CDoc1Reader::decryptData(const std::vector<uint8_t>& fmk,
         else if(skipKeyInfo > 0)
             continue;
         // EncryptedData/CipherData/CipherValue
-        else if(reader.isElement("CipherValue"))
+        else if(reader.isElement("CipherValue") && !reader.isEndElement())
         {
-            b64 = reader.readBase64();
+            found = true;
             break;
         }
     }
 
-    if(b64.empty()) {
+    if(!found) {
         setLastError("Failed to decode base64 data");
         return libcdoc::IO_ERROR;
     }
@@ -549,14 +549,26 @@ result_t CDoc1Reader::decryptData(const std::vector<uint8_t>& fmk,
         }
     };
 
-    VectorSource src(b64);
+    // Decode and decrypt while reading, so the payload is never held in memory whole
+    XMLReader::Base64Source src(reader);
     libcdoc::DecryptionSource dec(src, d->method, fmk);
+    // Malformed Base64 is a format error that says nothing about the key, so it does not count as a decryption failure
+    auto decodeFailed = [&] {
+        if (!src.isError())
+            return false;
+        setLastError("Failed to decode base64 data");
+        return true;
+    };
+    if(decodeFailed())
+        return libcdoc::IO_ERROR;
     if(dec.isError()) {
         setLastError("Failed to decrypt data");
         report_failure();
         return CRYPTO_ERROR;
     }
     libcdoc::result_t inner_rv = f(dec, d->mime);
+    if (inner_rv < OK && decodeFailed())
+        return libcdoc::IO_ERROR;
     if (inner_rv < OK) {
         // Body parse/decrypt failure. Could be a real I/O glitch, or a
         // tampered container - we cannot tell, and on principle we treat
@@ -566,6 +578,8 @@ result_t CDoc1Reader::decryptData(const std::vector<uint8_t>& fmk,
         return inner_rv;
     }
     libcdoc::result_t close_rv = dec.close();
+    if (close_rv != libcdoc::OK && decodeFailed())
+        return libcdoc::IO_ERROR;
     if (close_rv != libcdoc::OK) {
         setLastError("Failed to decrypt data");
         report_failure();

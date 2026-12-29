@@ -4,11 +4,6 @@
       "name": "zlib",
       "platform": "!osx & !ios"
     },
-    {
-      "name": "libxml2",
-      "default-features": false,
-      "platform": "!osx"
-    },
     "flatbuffers",
     "openssl"
   ],

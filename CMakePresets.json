@@ -121,7 +121,7 @@
     {
       "name": "sanitize",
       "displayName": "Sanitizers (ASan+UBSan)",
-      "description": "Debug build with AddressSanitizer and UndefinedBehaviorSanitizer for the unit tests; system dependencies, no vcpkg (requires boost-test, openssl, libxml2, zlib and flatbuffers development packages); leak detection on Linux",
+      "description": "Debug build with AddressSanitizer and UndefinedBehaviorSanitizer for the unit tests; system dependencies, no vcpkg (requires boost-test, openssl, zlib and flatbuffers development packages); leak detection on Linux",
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/build/${presetName}",
       "condition": {

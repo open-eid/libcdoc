@@ -57,6 +57,7 @@ add_library(cdoc
     DDocReader.cpp DDocReader.h
     DDocWriter.cpp DDocWriter.h
     # KeyShares.cpp KeyShares.h
+    Xml.h
     XmlReader.cpp XmlReader.h
     XmlWriter.cpp XmlWriter.h
     RcptInfo.h
@@ -98,7 +99,6 @@ if(LIBCDOC_CRYPTO_TRACE)
 endif()
 target_link_libraries(cdoc PRIVATE
     OpenSSL::SSL
-    LibXml2::LibXml2
     ZLIB::ZLIB
     $<$<BOOL:BUILD_SHARED_LIBS>:cdoc_ver>
     $<TARGET_NAME_IF_EXISTS:flatbuffers::flatbuffers>

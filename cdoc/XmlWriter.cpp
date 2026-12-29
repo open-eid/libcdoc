@@ -5,69 +5,10 @@
 
 #include "Io.h"
 #include "Utils.h"
+#include "Xml.h"
 
 #include <algorithm>
 #include <array>
-
-namespace {
-
-static constexpr void encodeBase64Group(const uint8_t *src, size_t count, char *out)
-{
-    constexpr char B64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    uint32_t v = uint32_t(src[0]) << 16;
-    if(count > 1)
-        v |= uint32_t(src[1]) << 8;
-    if(count > 2)
-        v |= src[2];
-    out[0] = B64[v >> 18 & 63];
-    out[1] = B64[v >> 12 & 63];
-    out[2] = count > 1 ? B64[v >> 6 & 63] : '=';
-    out[3] = count > 2 ? B64[v & 63] : '=';
-}
-
-constexpr bool isValidXmlText(std::string_view str)
-{
-    for (size_t pos = 0; pos < str.size();) {
-        auto byte = [&](size_t i) { return static_cast<uint8_t>(str[pos + i]); };
-        char32_t c;
-        size_t len;
-        if (byte(0) < 0x80) { c = byte(0); len = 1; }
-        else if ((byte(0) & 0xe0) == 0xc0) { c = byte(0) & 0x1f; len = 2; }
-        else if ((byte(0) & 0xf0) == 0xe0) { c = byte(0) & 0x0f; len = 3; }
-        else if ((byte(0) & 0xf8) == 0xf0) { c = byte(0) & 0x07; len = 4; }
-        else return false;
-        if (str.size() - pos < len) return false;
-        for (size_t i = 1; i < len; ++i) {
-            if ((byte(i) & 0xc0) != 0x80) return false;
-            c = c << 6 | (byte(i) & 0x3f);
-        }
-        constexpr char32_t minValue[] {0, 0, 0x80, 0x800, 0x10000};
-        if (c < minValue[len]) return false; // overlong encoding
-        // XML 1.0 Char: #x9 | #xA | #xD | [#x20-#xD7FF] | [#xE000-#xFFFD] | [#x10000-#x10FFFF]
-        if (!(c == 0x9 || c == 0xA || c == 0xD ||
-              (c >= 0x20 && c <= 0xD7FF) ||
-              (c >= 0xE000 && c <= 0xFFFD) ||
-              (c >= 0x10000 && c <= 0x10FFFF)))
-            return false;
-        pos += len;
-    }
-    return true;
-}
-
-static_assert([] {
-    constexpr uint8_t in[] {'M', 'a', 'n'};
-    char out[12] {};
-    encodeBase64Group(in, 3, out);
-    encodeBase64Group(in, 2, out + 4);
-    encodeBase64Group(in, 1, out + 8);
-    return std::string_view(out, 12) == "TWFuTWE=TQ==";
-}());
-
-static_assert(isValidXmlText("a\tb\nc\rd \xC3\xB5 \xF0\x9F\x98\x80"));
-static_assert(!isValidXmlText("a\x01" "b"));
-static_assert(!isValidXmlText("\xED\xA0\x80"));
-
-}
 
 using namespace libcdoc;
 
