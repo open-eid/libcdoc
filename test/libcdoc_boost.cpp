@@ -3356,6 +3356,54 @@ BOOST_AUTO_TEST_CASE(DDocRejectsEntities)
     BOOST_CHECK_EQUAL(libcdoc::DDOCReader(input.source).files(files), libcdoc::DATA_FORMAT_ERROR);
 }
 
+BOOST_AUTO_TEST_CASE(DDocAllowsUnknownSize)
+{
+    for (const char *declared : {"", "-1", "x", "4x"}) {
+        BOOST_TEST_CONTEXT("Size " << declared) {
+            XMLSource input(std::string("<SignedDoc><DataFile Filename='a' Size='") + declared + "'>aGVsbG8=</DataFile></SignedDoc>");
+            std::vector<libcdoc::DDOCReader::File> files;
+            BOOST_REQUIRE_EQUAL(libcdoc::DDOCReader(input.source).files(files), libcdoc::OK);
+            BOOST_REQUIRE_EQUAL(files.size(), 1u);
+            BOOST_TEST(files[0].data.size() == 5u);
+        }
+    }
+}
+
+BOOST_AUTO_TEST_CASE(DDocRejectsOversizedDeclarationBeforeReadingContent)
+{
+    // Keep the payload larger than the XML reader's read-ahead buffer.
+    const std::string payload(128 * 1024, 'A');
+    for (const char *declared : {"8589934593", "9223372036854775808", "18446744073709551616"}) {
+        BOOST_TEST_CONTEXT("Size " << declared) {
+            XMLSource input(std::string("<SignedDoc><DataFile Filename='a' Size='") + declared + "'>" + payload + "</DataFile></SignedDoc>");
+            std::vector<libcdoc::DDOCReader::File> files;
+            BOOST_TEST(libcdoc::DDOCReader(input.source).files(files) == libcdoc::DATA_FORMAT_ERROR);
+            BOOST_TEST(!input.source.isEof());
+        }
+    }
+}
+
+// The declared size must match the content, so consumers can rely on it
+BOOST_AUTO_TEST_CASE(DDocRejectsWrongDeclaredSize)
+{
+    struct DataConsumer final : public libcdoc::MultiDataConsumer {
+        std::string data;
+        libcdoc::result_t open(const std::string &, int64_t) final { return libcdoc::OK; }
+        libcdoc::result_t write(const uint8_t *src, size_t size) noexcept final { data.append((const char*)src, size); return libcdoc::result_t(size); }
+        libcdoc::result_t close() noexcept final { return libcdoc::OK; }
+        bool isError() noexcept final { return false; }
+    };
+    for (const char *declared : {"4", "6", "0"}) {
+        BOOST_TEST_CONTEXT("Size " << declared) {
+            DataConsumer dst;
+            XMLSource input(std::string("<SignedDoc><DataFile Filename='a' Size='") + declared + "'>aGVsbG8=</DataFile></SignedDoc>");
+            BOOST_TEST(libcdoc::DDOCReader(input.source).parse(&dst) == libcdoc::DATA_FORMAT_ERROR);
+            // Content past the declared size never reaches the consumer
+            BOOST_TEST(dst.data.size() <= std::min<size_t>(std::stoull(declared), 5));
+        }
+    }
+}
+
 BOOST_AUTO_TEST_CASE(DoesNotChangeGlobalExternalEntityLoader)
 {
     auto loader = xmlGetExternalEntityLoader();
@@ -3590,6 +3638,26 @@ BOOST_AUTO_TEST_CASE(PropagatesConsumerErrors)
         }), libcdoc::OUTPUT_STREAM_ERROR);
         BOOST_CHECK_EQUAL(first, libcdoc::OUTPUT_STREAM_ERROR);
         BOOST_CHECK_EQUAL(second, libcdoc::OUTPUT_STREAM_ERROR);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(DDocWriterEnforcesDeclaredSize)
+{
+    std::vector<uint8_t> container;
+    libcdoc::VectorConsumer dst(container);
+    libcdoc::DDOCWriter ddoc(dst);
+    auto data = pattern(5);
+    for (size_t size : {size_t(4), size_t(6), size_t(0)}) {
+        BOOST_TEST_CONTEXT("declared " << size) {
+            libcdoc::VectorSource src(data);
+            BOOST_CHECK_EQUAL(ddoc.addFile("a.bin", "application/octet-stream", size, src), libcdoc::DATA_FORMAT_ERROR);
+        }
+    }
+    if constexpr (sizeof(size_t) > 4) {
+        libcdoc::VectorSource src(data);
+        BOOST_CHECK_EQUAL(ddoc.addFile("a.bin", "application/octet-stream", size_t(libcdoc::MAX_FILE_SIZE) + 1, src),
+            libcdoc::WRONG_ARGUMENTS);
+        BOOST_CHECK_EQUAL(ddoc.addFile("a.bin", "application/octet-stream", size_t(-1), src), libcdoc::WRONG_ARGUMENTS);
     }
 }
 

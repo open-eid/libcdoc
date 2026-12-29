@@ -4,6 +4,9 @@
 #include "DDocWriter.h"
 
 #include "Io.h"
+#include "Utils.h"
+
+#include <utility>
 
 using namespace libcdoc;
 
@@ -36,7 +39,13 @@ int64_t DDOCWriter::addFile(const std::string &file, const std::string &mime, si
 {
     if (state != OK)
         return state;
-    return writeBase64Element(DDOC, "DataFile", [&src](DataConsumer &dst){ return src.readAll(dst); }, {
+    // DDOCReader rejects larger sizes and content that does not match the declared size
+    if (std::cmp_greater(size, MAX_FILE_SIZE))
+        return WRONG_ARGUMENTS;
+    return writeBase64Element(DDOC, "DataFile", [&src, size](DataConsumer &dst) -> int64_t {
+        auto rv = src.readAll(dst);
+        return rv >= 0 && std::cmp_not_equal(rv, size) ? result_t(DATA_FORMAT_ERROR) : rv;
+    }, {
         {"ContentType", "EMBEDDED_BASE64"},
         {"Filename", file},
         {"Id", "D" + std::to_string(fileCount++)},
@@ -55,6 +64,8 @@ int64_t DDOCWriter::addFile(const std::string &file, const std::string &mime, co
 {
     if (state != OK)
         return state;
+    if (std::cmp_greater(data.size(), MAX_FILE_SIZE))
+        return WRONG_ARGUMENTS;
     return writeBase64Element(DDOC, "DataFile", data, {
         {"ContentType", "EMBEDDED_BASE64"},
         {"Filename", file},

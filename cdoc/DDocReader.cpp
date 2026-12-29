@@ -4,6 +4,9 @@
 #include "DDocReader.h"
 #include "CDoc.h"
 #include "Io.h"
+#include "Utils.h"
+
+#include <utility>
 
 using namespace libcdoc;
 
@@ -17,7 +20,16 @@ DDOCReader::parse(MultiDataConsumer *dst)
         if(!isElement("DataFile"))
             continue;
         std::string name = attribute("Filename");
+        // Keep the unknown-size fallback for malformed values without hiding decimal overflow.
+        const auto declared = attribute("Size");
+        int64_t size = -1;
+        if (!declared.empty() && declared.find_first_not_of("0123456789") == std::string::npos) {
+            if (!parseInteger(declared, size) || size > MAX_FILE_SIZE)
+                return libcdoc::DATA_FORMAT_ERROR;
+        }
         std::vector<uint8_t> content = readBase64();
+        if (size >= 0 && std::cmp_not_equal(content.size(), size))
+            return libcdoc::DATA_FORMAT_ERROR;
         if (auto rv = dst->open(name, content.size()); rv != libcdoc::OK)
             return rv;
         if (auto rv = dst->write(content.data(), content.size()); rv < 0)
