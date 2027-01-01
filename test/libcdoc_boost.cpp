@@ -3306,11 +3306,134 @@ BOOST_AUTO_TEST_CASE(ReadsPlainXml)
     BOOST_TEST(reader.readText() == "text");
 }
 
+BOOST_AUTO_TEST_CASE(ContentReadsReportXmlErrors)
+{
+    for (bool base64 : {false, true}) {
+        // Keep the error beyond the initial read-ahead so the content helper
+        // encounters it.
+        XMLSource input("<root>" + std::string(8192, 'A') +
+                        "&undefined;</root>");
+        libcdoc::XMLReader reader(input.source);
+
+        BOOST_REQUIRE(reader.read());
+        BOOST_REQUIRE(reader.isElement("root"));
+        if (base64)
+            BOOST_CHECK(reader.readBase64().empty());
+        else
+            BOOST_CHECK(reader.readText().empty());
+        BOOST_CHECK(reader.hasError());
+        BOOST_CHECK(!reader.read());
+        BOOST_CHECK(reader.hasError());
+    }
+}
+
+BOOST_AUTO_TEST_CASE(Base64ErrorsAreNotXmlErrors)
+{
+    for (const char *content : {"", "!!!"}) {
+        XMLSource input(std::string("<root>") + content + "</root>");
+        libcdoc::XMLReader reader(input.source);
+
+        BOOST_REQUIRE(reader.read());
+        BOOST_CHECK(reader.readBase64().empty());
+        BOOST_CHECK(!reader.hasError());
+    }
+}
+
+BOOST_AUTO_TEST_CASE(CDoc1ReportsXmlErrorsDuringDecryption)
+{
+    const std::string prefix = "<?xml version=\"1.0\"?><EncryptedData>"
+                               "<CipherData><CipherValue>";
+    const std::string suffix = "</CipherValue></CipherData></EncryptedData>";
+    XMLSource input(prefix + std::string(8192, 'A') + suffix);
+    std::unique_ptr<libcdoc::CDocReader> reader(
+        libcdoc::CDocReader::createReader(&input.source, false, nullptr,
+                                          nullptr, nullptr));
+    BOOST_REQUIRE(reader != nullptr);
+
+    // The constructor parses the source too; corrupt its contents before the
+    // decryption reread, both inside and before CipherValue.
+    const std::string bad_text = std::string(8192, 'A') + "&undefined;";
+    for (const std::string &malformed :
+         {prefix + bad_text + suffix, "<?xml version=\"1.0\"?><EncryptedData>" +
+                                          bad_text + "</EncryptedData>"}) {
+        input.data.assign(malformed.cbegin(), malformed.cend());
+        const std::vector<uint8_t> fmk(32);
+        CDoc2Errors::RecordingConsumer output;
+        BOOST_CHECK_EQUAL(reader->decrypt(fmk, &output),
+                          libcdoc::DATA_FORMAT_ERROR);
+        BOOST_CHECK_EQUAL(reader->getLastErrorStr(), "Cannot parse container");
+        BOOST_CHECK(output.names.empty());
+        BOOST_CHECK_EQUAL(reader->beginDecryption(fmk),
+                          libcdoc::DATA_FORMAT_ERROR);
+        BOOST_CHECK_EQUAL(reader->getLastErrorStr(), "Cannot parse container");
+    }
+}
+
+BOOST_AUTO_TEST_CASE(CDoc1PreservesBase64Errors)
+{
+    for (const char *content : {"", "!!!"}) {
+        XMLSource input(std::string("<?xml version=\"1.0\"?><EncryptedData>"
+                                    "<CipherData><CipherValue>") +
+                        content +
+                        "</CipherValue></CipherData></EncryptedData>");
+        std::unique_ptr<libcdoc::CDocReader> reader(
+            libcdoc::CDocReader::createReader(&input.source, false, nullptr,
+                                              nullptr, nullptr));
+        BOOST_REQUIRE(reader != nullptr);
+
+        CDoc2Errors::RecordingConsumer output;
+        BOOST_CHECK_EQUAL(reader->decrypt(std::vector<uint8_t>(32), &output),
+                          libcdoc::IO_ERROR);
+        BOOST_CHECK_EQUAL(reader->getLastErrorStr(),
+                          "Failed to decode base64 data");
+    }
+}
+
+BOOST_AUTO_TEST_CASE(CDoc1PreservesInputErrors)
+{
+    struct FailingSource final : libcdoc::VectorSource {
+        using VectorSource::VectorSource;
+
+        libcdoc::result_t read(uint8_t *dst, size_t size) noexcept override
+        {
+            if (fail_reads) {
+                failed = true;
+                return libcdoc::INPUT_STREAM_ERROR;
+            }
+            return VectorSource::read(dst, size);
+        }
+        bool isError() noexcept override { return failed; }
+
+        bool fail_reads = false;
+        bool failed = false;
+    };
+
+    XMLSource input("<?xml version=\"1.0\"?><EncryptedData>"
+                    "<CipherData><CipherValue>AAAA</CipherValue></CipherData>"
+                    "</EncryptedData>");
+    FailingSource source(input.data);
+    std::unique_ptr<libcdoc::CDocReader> reader(
+        libcdoc::CDocReader::createReader(&source, false, nullptr, nullptr,
+                                          nullptr));
+    BOOST_REQUIRE(reader != nullptr);
+
+    source.fail_reads = true;
+    const std::vector<uint8_t> fmk(32);
+    CDoc2Errors::RecordingConsumer output;
+    BOOST_CHECK_EQUAL(reader->decrypt(fmk, &output), libcdoc::IO_ERROR);
+    BOOST_CHECK_EQUAL(reader->getLastErrorStr(), "Cannot parse container");
+    BOOST_CHECK(output.names.empty());
+    BOOST_CHECK_EQUAL(reader->beginDecryption(fmk), libcdoc::IO_ERROR);
+}
+
 static void rejectsUnsupportedXml(std::string_view xml)
 {
     XMLSource input(xml);
     libcdoc::XMLReader reader(input.source);
     BOOST_CHECK(!reader.read());
+    BOOST_CHECK(reader.hasError());
+    BOOST_CHECK(!reader.read());
+    BOOST_CHECK(reader.hasError());
 }
 
 BOOST_AUTO_TEST_CASE(RejectsDoctype)

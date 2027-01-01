@@ -534,6 +534,12 @@ result_t CDoc1Reader::decryptData(const std::vector<uint8_t>& fmk,
         }
     }
 
+    if (reader.hasError()) {
+        setLastError("Cannot parse container");
+        return d->dsrc->isError() ? libcdoc::IO_ERROR
+                                  : libcdoc::DATA_FORMAT_ERROR;
+    }
+
     if(b64.empty()) {
         setLastError("Failed to decode base64 data");
         return libcdoc::IO_ERROR;
