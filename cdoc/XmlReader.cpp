@@ -65,7 +65,7 @@ bool XMLReader::isElement(const char *elem) const
 
 bool XMLReader::read()
 {
-    if (!d) return false;
+    if (!d || error) return false;
     if (int result = xmlTextReaderRead(d); result != 1)
     {
         error = result < 0;
@@ -87,18 +87,14 @@ bool XMLReader::read()
 
 std::vector<uint8_t> XMLReader::readBase64()
 {
-    if (!d) return {};
-    xmlTextReaderRead(d);
-    if (xmlTextReaderNodeType(d) == XML_READER_TYPE_ENTITY_REFERENCE)
+    if (!read())
         return {};
     return libcdoc::Crypto::decodeBase64(xmlTextReaderConstValue(d));
 }
 
 std::string XMLReader::readText()
 {
-    if (!d) return {};
-    xmlTextReaderRead(d);
-    if (xmlTextReaderNodeType(d) == XML_READER_TYPE_ENTITY_REFERENCE)
+    if (!read())
         return {};
     return tostring(xmlTextReaderConstValue(d));
 }
